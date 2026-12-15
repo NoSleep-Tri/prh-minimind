@@ -73,7 +73,7 @@ def is_valid_pair(prompt: str, response: str, max_prompt_chars: int = 600, max_r
 
 
 def collect_from_sources(
-    sources: list[str],
+    sources: list[str | tuple[str, str | None]],
     target_count: int,
     prefer_lang: str,
     max_prompt_chars: int,
@@ -84,12 +84,18 @@ def collect_from_sources(
     sys_msg = "Bạn là trợ lý AI song ngữ Việt-Anh thông minh, trả lời chính xác, tự nhiên và súc tích."
     collected: list[dict[str, str]] = []
 
-    for ds_name in sources:
+    for src in sources:
         if len(collected) >= target_count:
             break
-        print(f"[distill-dl] Streaming {ds_name} (need {target_count - len(collected)} more)...")
+        ds_name, cfg_name = src if isinstance(src, tuple) else (src, None)
+        label = f"{ds_name} ({cfg_name})" if cfg_name else ds_name
+        print(f"[distill-dl] Streaming {label} (need {target_count - len(collected)} more)...")
         try:
-            ds = load_dataset(ds_name, split="train", streaming=True)
+            ds = (
+                load_dataset(ds_name, cfg_name, split="train", streaming=True)
+                if cfg_name
+                else load_dataset(ds_name, split="train", streaming=True)
+            )
             added = 0
             scanned = 0
             for row in ds:
@@ -106,38 +112,72 @@ def collect_from_sources(
                 # Avoid scanning forever if a dataset has mostly ultra-long CoT rows
                 if scanned >= target_count * 12 and added == 0:
                     break
-            print(f"[distill-dl] Collected {added} clean samples from {ds_name}")
+            print(f"[distill-dl] Collected {added} clean samples from {label}")
         except Exception as exc:
-            print(f"[distill-dl] Warning: {ds_name} skipped ({exc})")
+            print(f"[distill-dl] Warning: {label} skipped ({exc})")
 
     return collected
 
 
+def build_translation_qa(pairs_jsonl: str | Path, max_samples: int = 10000) -> list[dict[str, str]]:
+    """Turn clean Vi-En pairs into bilingual translation QA turns."""
+    sys_msg = "Bạn là trợ lý AI song ngữ Việt-Anh thông minh, trả lời chính xác, tự nhiên và súc tích."
+    rows: list[dict[str, str]] = []
+    path = Path(pairs_jsonl)
+    if not path.exists() or max_samples <= 0:
+        return rows
+
+    with open(path, "r", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if len(rows) >= max_samples:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            vi = (item.get("view1") or "").strip()
+            en = (item.get("view2") or "").strip()
+            if not (15 <= len(vi) <= 350 and 15 <= len(en) <= 350):
+                continue
+            if i % 2 == 0:
+                rows.append({"system": sys_msg, "prompt": f"Translate to English: {vi}", "response": en})
+            else:
+                rows.append({"system": sys_msg, "prompt": f"Dịch sang tiếng Việt: {en}", "response": vi})
+    return rows
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download ready-made Claude (EN) + GPT-4 (VI) distill dataset")
+    parser = argparse.ArgumentParser(description="Download ready-made Claude/GPT-4 (VI+EN) distill dataset")
     parser.add_argument("--out_jsonl", type=str, required=True)
-    parser.add_argument("--max_vi", type=int, default=15000, help="Number of Vietnamese GPT-4 distilled samples")
-    parser.add_argument("--max_en", type=int, default=15000, help="Number of English Claude distilled samples")
+    parser.add_argument("--pairs_jsonl", type=str, default=None, help="Optional good_views.jsonl for Vi<->En translation QA")
+    parser.add_argument("--max_vi", type=int, default=60000, help="Number of Vietnamese distilled samples")
+    parser.add_argument("--max_en", type=int, default=60000, help="Number of English distilled samples")
+    parser.add_argument("--max_trans", type=int, default=10000, help="Number of Vi<->En translation QA samples")
     parser.add_argument("--max_prompt_chars", type=int, default=600)
     parser.add_argument("--max_resp_chars", type=int, default=1200)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    vi_sources = [
+    vi_sources: list[str | tuple[str, str | None]] = [
         "5CD-AI/Vietnamese-alpaca-gpt4-gg-translated",
         "bkai-foundation-models/vi-alpaca",
         "5CD-AI/Vietnamese-Multi-turn-Chat-Alpaca",
+        "5CD-AI/Vietnamese-meta-math-MetaMathQA-40K-gg-translated",
     ]
-    en_sources = [
+    en_sources: list[str | tuple[str, str | None]] = [
         "clzoro/Claude-Distills",
-        "nothingiisreal/Claude-3-Opus-Instruct-15K",
+        ("nothingiisreal/Claude-3-Opus-Instruct-15K", "Instruct Data v1 - Merged"),
         "qsardor/Claude-Sonnet-Opus",
+        ("HuggingFaceTB/smoltalk", "all"),
+        "teknium/OpenHermes-2.5",
+        "vicgalle/alpaca-gpt4",
     ]
 
     vi_rows = collect_from_sources(vi_sources, args.max_vi, "vi", args.max_prompt_chars, args.max_resp_chars)
     en_rows = collect_from_sources(en_sources, args.max_en, "en", args.max_prompt_chars, args.max_resp_chars)
+    trans_rows = build_translation_qa(args.pairs_jsonl, args.max_trans) if args.pairs_jsonl else []
 
-    all_rows = vi_rows + en_rows
+    all_rows = vi_rows + en_rows + trans_rows
     rng = random.Random(args.seed)
     rng.shuffle(all_rows)
 
@@ -147,7 +187,10 @@ def main() -> None:
         for row in all_rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    print(f"[distill-dl] Saved {len(all_rows)} samples (VI={len(vi_rows)}, EN={len(en_rows)}) -> {out_path}")
+    print(
+        f"[distill-dl] Saved {len(all_rows)} samples "
+        f"(VI={len(vi_rows)}, EN={len(en_rows)}, TRANS={len(trans_rows)}) -> {out_path}"
+    )
 
 
 if __name__ == "__main__":

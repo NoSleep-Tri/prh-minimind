@@ -336,16 +336,27 @@ class MiniMindPRH(nn.Module):
         max_new_tokens: int = 128,
         temperature: float = 0.7,
         top_p: float = 0.9,
+        repetition_penalty: float = 1.15,
         eos_token_id: Optional[int] = None,
     ) -> torch.Tensor:
         self.eval()
         eos_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
         generated = input_ids
+        prompt_len = input_ids.shape[1]
 
         for _ in range(max_new_tokens):
             ctx = generated[:, -self.config.max_position_embeddings :]
             out = self.forward(ctx)
             logits = out["logits"][:, -1, :].float()
+
+            if repetition_penalty != 1.0 and generated.shape[1] > prompt_len:
+                gen_tokens = generated[:, prompt_len:]
+                for b in range(logits.shape[0]):
+                    seen = gen_tokens[b].unique()
+                    scores = logits[b, seen]
+                    logits[b, seen] = torch.where(
+                        scores < 0, scores * repetition_penalty, scores / repetition_penalty
+                    )
 
             if temperature <= 0.0:
                 next_token = logits.argmax(dim=-1, keepdim=True)

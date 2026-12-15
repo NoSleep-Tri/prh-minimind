@@ -66,8 +66,8 @@ def test_lejepa_good_views_forward_and_backward():
     out["loss"].backward()
     optimizer.step()
 
-    # Check generation works
-    gen = model.generate(v1[:1, :4], max_new_tokens=6, temperature=0.8)
+    # Check generation works with repetition_penalty
+    gen = model.generate(v1[:1, :4], max_new_tokens=6, temperature=0.8, repetition_penalty=1.2)
     assert gen.shape[1] >= 5
 
 
@@ -141,8 +141,13 @@ def test_distillation_kl_loss():
     assert torch.isfinite(out["loss"]) and out["loss"].item() == 0.0
 
 
-def test_download_distill_helpers():
-    from scripts.download_distill_data import clean_response, extract_pair_from_row, is_valid_pair
+def test_download_distill_helpers(tmp_path: Path):
+    from scripts.download_distill_data import (
+        build_translation_qa,
+        clean_response,
+        extract_pair_from_row,
+        is_valid_pair,
+    )
 
     raw = "<think>long internal chain of thought...</think>\nĐây là câu trả lời ngắn gọn và chính xác."
     cleaned = clean_response(raw)
@@ -167,6 +172,14 @@ def test_download_distill_helpers():
     assert pair_msg is not None
     assert is_valid_pair(pair_msg[0], clean_response(pair_msg[1]))
     assert not is_valid_pair("Hi there friend", "I am Claude, an AI assistant.")
+
+    pairs_file = tmp_path / "pairs.jsonl"
+    pairs_file.write_text(
+        json.dumps({"view1": "Hôm nay trời rất đẹp và nắng ấm.", "view2": "Today the weather is very nice and sunny."}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    t_rows = build_translation_qa(pairs_file, max_samples=5)
+    assert len(t_rows) == 1 and "Translate to English:" in t_rows[0]["prompt"]
 
 
 def test_colab_notebook_valid_json():

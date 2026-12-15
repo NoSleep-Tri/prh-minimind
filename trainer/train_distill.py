@@ -17,7 +17,7 @@ from transformers import AutoTokenizer
 from data.good_views import GoodViewPairDataset, SFTDataset
 from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
-from trainer.train_pretrain import detect_device_and_dtype, save_checkpoint
+from trainer.train_pretrain import detect_device_and_dtype, get_lr, save_checkpoint
 
 
 def distillation_kl_loss(
@@ -54,9 +54,9 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--kl_alpha", type=float, default=0.5, help="Weight on white-box KL when --teacher_ckpt is set")
     parser.add_argument("--temperature", type=float, default=2.0)
-    parser.add_argument("--inv_weight", type=float, default=10.0)
-    parser.add_argument("--sigreg_weight", type=float, default=0.50)
-    parser.add_argument("--prh_every", type=int, default=4, help="Run PRH retention step every N optimizer steps")
+    parser.add_argument("--inv_weight", type=float, default=2.0)
+    parser.add_argument("--sigreg_weight", type=float, default=0.10)
+    parser.add_argument("--prh_every", type=int, default=8, help="Run PRH retention step every N optimizer steps")
     parser.add_argument("--save_every", type=int, default=200)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -196,6 +196,11 @@ def main() -> None:
                 scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
 
+            total_steps = max(steps_per_epoch * args.epochs, 1)
+            cur_lr = get_lr(global_step, max(total_steps // 20, 1), total_steps, args.lr, args.lr * 0.1)
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
+
             if is_xla:
                 xm.optimizer_step(optimizer)
                 xm.mark_step()
@@ -213,8 +218,8 @@ def main() -> None:
 
             if global_step % 20 == 0 or global_step == 1:
                 print(
-                    f"[distill] epoch={epoch} step={global_step} | "
-                    f"loss={loss.item():.4f} (ce={ce_loss.item():.4f}) | {time.time() - t0:.1f}s"
+                    f"[distill] epoch={epoch} step={global_step}/{total_steps} | "
+                    f"loss={loss.item():.4f} (ce={ce_loss.item():.4f}) | lr={cur_lr:.2e} | {time.time() - t0:.1f}s"
                 )
             if global_step % args.save_every == 0:
                 save_checkpoint(out_dir / "latest.pt", student, optimizer, global_step, config, backend)

@@ -57,13 +57,27 @@ def evaluate_retrieval(
 
 
 @torch.no_grad()
-def chat_once(model: MiniMindPRH, tok, prompt: str, device: torch.device, max_new_tokens: int = 128) -> str:
+def chat_once(
+    model: MiniMindPRH,
+    tok,
+    prompt: str,
+    device: torch.device,
+    max_new_tokens: int = 128,
+    temperature: float = 0.5,
+    repetition_penalty: float = 1.2,
+) -> str:
     full_prompt = (
-        f"<|bos|><|system|>Bạn là trợ lý AI song ngữ Việt-Anh thông minh và ngắn gọn."
+        f"<|bos|><|system|>Bạn là trợ lý AI song ngữ Việt-Anh thông minh, trả lời chính xác, tự nhiên và súc tích."
         f"<|user|>{prompt}<|assistant|>"
     )
     ids = tok(full_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
-    out_ids = model.generate(ids, max_new_tokens=max_new_tokens, temperature=0.7, top_p=0.9)
+    out_ids = model.generate(
+        ids,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_p=0.9,
+        repetition_penalty=repetition_penalty,
+    )
     gen_ids = out_ids[0, ids.shape[1] :]
     return tok.decode(gen_ids, skip_special_tokens=True)
 
@@ -74,20 +88,30 @@ def main() -> None:
     parser.add_argument("--tokenizer_dir", type=str, required=True)
     parser.add_argument("--pairs_jsonl", type=str, default=None)
     parser.add_argument("--prompt", type=str, default="Giải thích ngắn gọn Machine Learning là gì?")
+    parser.add_argument("--temperature", type=float, default=0.5)
+    parser.add_argument("--repetition_penalty", type=float, default=1.2)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
-    ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     config = PRHMiniMindConfig(**ckpt["config"])
-    model = MiniMindPRH(config).to(device)
-    model.load_state_dict(ckpt["model"])
+    model = MiniMindPRH(config)
+    model.load_state_dict({k: v.float() for k, v in ckpt["model"].items()})
+    model = model.to(device).eval()
 
     if args.pairs_jsonl:
         metrics = evaluate_retrieval(model, tok, args.pairs_jsonl, device)
         print(f"[eval] Retrieval ({int(metrics['n_pairs'])} pairs): R@1={metrics['r_at_1']:.4f}, R@5={metrics['r_at_5']:.4f}, SIGReg={metrics['sigreg']:.4f}")
 
-    reply = chat_once(model, tok, args.prompt, device)
+    reply = chat_once(
+        model,
+        tok,
+        args.prompt,
+        device,
+        temperature=args.temperature,
+        repetition_penalty=args.repetition_penalty,
+    )
     print(f"\n[Prompt]: {args.prompt}\n[Reply]: {reply}")
 
 
