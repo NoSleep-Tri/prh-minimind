@@ -160,8 +160,10 @@ def main() -> None:
 
     vi_sources: list[str | tuple[str, str | None]] = [
         "5CD-AI/Vietnamese-alpaca-gpt4-gg-translated",
+        "Phuc-HugigFace/Vietnamese-SFT-Corpus-V2",
         "bkai-foundation-models/vi-alpaca",
         "5CD-AI/Vietnamese-Multi-turn-Chat-Alpaca",
+        "522H0134-NguyenNhatHuy/vietnamese-sft-10k",
         "5CD-AI/Vietnamese-meta-math-MetaMathQA-40K-gg-translated",
     ]
     en_sources: list[str | tuple[str, str | None]] = [

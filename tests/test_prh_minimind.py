@@ -182,6 +182,37 @@ def test_download_distill_helpers(tmp_path: Path):
     assert len(t_rows) == 1 and "Translate to English:" in t_rows[0]["prompt"]
 
 
+def test_agent_sft_and_server_helpers(tmp_path: Path):
+    from scripts.generate_agent_sft import build_computer_use_samples
+    from serve.openai_server import MiniMindEngine, parse_tool_action
+
+    rows = build_computer_use_samples(n_samples=20, seed=7)
+    assert len(rows) == 20
+    parsed_count = sum(1 for r in rows if parse_tool_action(r["response"]) is not None)
+    assert parsed_count >= 16  # 9/10 kinds emit {"name": ..., "args": ...}
+
+    assert parse_tool_action('prefix {"name":"mouse_click","args":{"button":"left","x":10,"y":20}} suffix') == {
+        "name": "mouse_click",
+        "args": {"button": "left", "x": 10, "y": 20},
+    }
+    assert parse_tool_action("not json") is None
+
+    # Smoke-test MiniMindEngine chat + embed
+    c = ["Xin chào thế giới", "Hello world"] * 15
+    tok = train_bpe_tokenizer(c, tmp_path / "tok", vocab_size=512, min_frequency=1)
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    cfg.vocab_size = len(tok)
+    m = MiniMindPRH(cfg)
+    ckpt_path = tmp_path / "ckpt.pt"
+    torch.save({"model": m.state_dict(), "config": cfg.__dict__}, ckpt_path)
+
+    engine = MiniMindEngine(str(ckpt_path), str(tmp_path / "tok"), device="cpu")
+    vecs = engine.embed(["Xin chào", "Hello"])
+    assert len(vecs) == 2 and len(vecs[0]) == cfg.proj_dim
+    reply = engine.chat([{"role": "user", "content": "Xin chào"}], max_tokens=8)
+    assert isinstance(reply, str)
+
+
 def test_colab_notebook_valid_json():
     nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "train_colab.ipynb"
     nb = nbformat.read(nb_path, as_version=4)
