@@ -259,11 +259,14 @@ class MiniMindPRH(nn.Module):
         if labels is not None:
             shift_logits = logits[:, :-1, :].contiguous()
             shift_labels = labels[:, 1:].contiguous()
-            out["loss"] = F.cross_entropy(
+            per_tok = F.cross_entropy(
                 shift_logits.view(-1, shift_logits.size(-1)).float(),
                 shift_labels.view(-1),
                 ignore_index=-100,
+                reduction="none",
             )
+            valid_f = (shift_labels.view(-1) != -100).float()
+            out["loss"] = (per_tok * valid_f).sum() / valid_f.sum().clamp_min(1.0)
         return out
 
     def forward_good_views(

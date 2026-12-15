@@ -133,6 +133,13 @@ def test_distillation_kl_loss():
     kl.backward()
     assert student_logits.grad is not None
 
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    m = MiniMindPRH(cfg)
+    ids = torch.randint(3, cfg.vocab_size, (2, 8))
+    all_masked = torch.full_like(ids, -100)
+    out = m(ids, labels=all_masked)
+    assert torch.isfinite(out["loss"]) and out["loss"].item() == 0.0
+
 
 def test_download_distill_helpers():
     from scripts.download_distill_data import clean_response, extract_pair_from_row, is_valid_pair
