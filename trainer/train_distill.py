@@ -126,7 +126,7 @@ def main() -> None:
             if backend == "cuda":
                 with torch.amp.autocast("cuda", dtype=dtype):
                     out = student(input_ids, attention_mask=attention_mask, labels=labels)
-                    ce_loss = out["ntp_loss"]
+                    ce_loss = out["loss"]
                     if teacher is not None:
                         with torch.no_grad():
                             t_out = teacher(input_ids, attention_mask=attention_mask)
@@ -138,7 +138,7 @@ def main() -> None:
                 scaler.scale(scaled_loss).backward()
             else:
                 out = student(input_ids, attention_mask=attention_mask, labels=labels)
-                ce_loss = out["ntp_loss"]
+                ce_loss = out["loss"]
                 if teacher is not None:
                     with torch.no_grad():
                         t_out = teacher(input_ids, attention_mask=attention_mask)
