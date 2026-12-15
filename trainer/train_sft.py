@@ -108,6 +108,8 @@ def main() -> None:
                 else:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
+                    if backend == "tpu" and hasattr(torch, "accelerator"):
+                        torch.accelerator.synchronize()
 
                 optimizer.zero_grad(set_to_none=True)
                 step += 1
@@ -120,6 +122,8 @@ def main() -> None:
                     )
             elif is_xla:
                 xm.mark_step()
+            elif backend == "tpu" and hasattr(torch, "accelerator"):
+                torch.accelerator.synchronize()
 
         save_checkpoint(out_dir / f"sft_epoch_{epoch+1}.pt", model, optimizer, step, config, backend=backend)
 

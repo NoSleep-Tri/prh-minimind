@@ -236,6 +236,8 @@ def main() -> None:
 
             if is_xla and args.grad_accum > 1:
                 xm.mark_step()
+            elif backend == "tpu" and args.grad_accum > 1 and hasattr(torch, "accelerator"):
+                torch.accelerator.synchronize()
 
             last_out = out
             last_is_mono = use_mono
@@ -251,6 +253,8 @@ def main() -> None:
         else:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            if backend == "tpu" and hasattr(torch, "accelerator"):
+                torch.accelerator.synchronize()
 
         if (step + 1) % args.log_every == 0 or step == start_step:
             dt = time.time() - t0
