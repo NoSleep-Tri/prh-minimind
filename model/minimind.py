@@ -96,7 +96,19 @@ class GroupedQueryAttention(nn.Module):
             v = v.repeat_interleave(self.num_kv_groups, dim=1)
 
         drop_p = self.dropout if self.training else 0.0
-        if attn_mask is None:
+        if q.device.type == "tpu":
+            scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+            if attn_mask is not None:
+                scores = scores + attn_mask
+            else:
+                causal = torch.triu(
+                    torch.full((seq_len, seq_len), float("-inf"), device=q.device, dtype=q.dtype),
+                    diagonal=1,
+                )
+                scores = scores + causal.unsqueeze(0).unsqueeze(0)
+            probs = F.softmax(scores.float(), dim=-1).to(q.dtype)
+            out = torch.matmul(probs, v)
+        elif attn_mask is None:
             out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop_p, is_causal=True)
         else:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop_p)
@@ -144,7 +156,7 @@ class PRHProjector(nn.Module):
         self.net = nn.Sequential(
             nn.Linear(hidden_size, proj_hidden_dim, bias=False),
             nn.GELU(),
-            nn.LayerNorm(proj_hidden_dim),
+            RMSNorm(proj_hidden_dim),
             nn.Linear(proj_hidden_dim, proj_dim, bias=False),
         )
 

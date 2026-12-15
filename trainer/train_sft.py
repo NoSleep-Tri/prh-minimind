@@ -48,7 +48,10 @@ def main() -> None:
     config = PRHMiniMindConfig(**ckpt["config"])
     model = MiniMindPRH(config)
     model.load_state_dict(ckpt["model"])
-    model.to(device)
+    if backend == "tpu":
+        model.to(device=device, dtype=torch.bfloat16)
+    else:
+        model.to(device)
 
     num_workers = 0 if backend in ("tpu", "xla") else 2
     ds = SFTDataset(args.sft_jsonl, tok, max_len=args.max_len)
@@ -66,8 +69,8 @@ def main() -> None:
     def autocast_ctx():
         if backend == "cuda":
             return torch.amp.autocast("cuda", dtype=dtype)
-        if backend in ("tpu", "xla"):
-            return torch.amp.autocast(backend, dtype=torch.bfloat16)
+        if backend == "xla":
+            return torch.amp.autocast("xla", dtype=torch.bfloat16)
         return nullcontext()
 
     model.train()
