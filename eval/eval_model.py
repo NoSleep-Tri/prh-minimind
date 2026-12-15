@@ -1,6 +1,13 @@
 """Evaluate MiniMind-PRH: Cross-lingual Retrieval R@1/R@5, SIGReg isotropy, and Chat Generation."""
 
 import argparse
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader

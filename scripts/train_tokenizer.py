@@ -1,8 +1,13 @@
 """Train a compact bilingual (Vietnamese-English) BPE tokenizer."""
 
 import argparse
+import sys
 from pathlib import Path
 from typing import Iterable
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
