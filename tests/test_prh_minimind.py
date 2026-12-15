@@ -134,6 +134,34 @@ def test_distillation_kl_loss():
     assert student_logits.grad is not None
 
 
+def test_download_distill_helpers():
+    from scripts.download_distill_data import clean_response, extract_pair_from_row, is_valid_pair
+
+    raw = "<think>long internal chain of thought...</think>\nĐây là câu trả lời ngắn gọn và chính xác."
+    cleaned = clean_response(raw)
+    assert "<think>" not in cleaned
+    assert cleaned.startswith("Đây là câu trả lời")
+
+    pair_vi = extract_pair_from_row(
+        {"instruction_vi": "Giải thích AI", "input_vi": "", "output_vi": "AI là trí tuệ nhân tạo giúp máy tính học hỏi."},
+        prefer_lang="vi",
+    )
+    assert pair_vi is not None and is_valid_pair(*pair_vi)
+
+    pair_msg = extract_pair_from_row(
+        {
+            "messages": [
+                {"role": "user", "content": "What is Python?"},
+                {"role": "assistant", "content": "<think>simple</think>Python is a high-level programming language."},
+            ]
+        },
+        prefer_lang="en",
+    )
+    assert pair_msg is not None
+    assert is_valid_pair(pair_msg[0], clean_response(pair_msg[1]))
+    assert not is_valid_pair("Hi there friend", "I am Claude, an AI assistant.")
+
+
 def test_colab_notebook_valid_json():
     nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "train_colab.ipynb"
     nb = nbformat.read(nb_path, as_version=4)
