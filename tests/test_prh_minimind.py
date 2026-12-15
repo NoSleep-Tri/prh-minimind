@@ -1,0 +1,96 @@
+import json
+from pathlib import Path
+
+import nbformat
+import torch
+
+from data.good_views import GoodViewPairDataset, MonolingualDataset, SFTDataset
+from model.config import PRHMiniMindConfig
+from model.minimind import MiniMindPRH
+from model.prh_losses import LeJEPALoss, sigreg_loss
+from scripts.train_tokenizer import train_bpe_tokenizer
+
+
+def test_parameter_counts():
+    cfg_64m = PRHMiniMindConfig.preset("64m")
+    model_64m = MiniMindPRH(cfg_64m)
+    params_m = model_64m.count_parameters() / 1e6
+    assert 60.0 <= params_m <= 75.0, f"Expected ~64M-70M params, got {params_m:.2f}M"
+
+
+def test_sigreg_distinguishes_gaussian_from_collapse():
+    torch.manual_seed(42)
+    z_iso = torch.randn(256, 64)
+    z_collapsed = torch.ones(256, 64) * 3.0
+
+    loss_iso = sigreg_loss(z_iso, num_slices=128)
+    loss_collapsed = sigreg_loss(z_collapsed, num_slices=128)
+
+    assert torch.isfinite(loss_iso) and torch.isfinite(loss_collapsed)
+    assert loss_collapsed > loss_iso * 10.0
+
+
+def test_lejepa_good_views_forward_and_backward():
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    model = MiniMindPRH(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    v1 = torch.randint(3, cfg.vocab_size, (4, 16))
+    v2 = torch.randint(3, cfg.vocab_size, (4, 16))
+    m1 = torch.ones_like(v1)
+    m2 = torch.ones_like(v2)
+    m1[:, -2:] = 0
+
+    out = model.forward_good_views(v1, m1, v2, m2)
+    assert torch.isfinite(out["loss"])
+    assert out["ntp_loss"] > 0
+    assert out["inv_loss"] >= 0
+    assert out["sigreg_loss"] >= 0
+
+    optimizer.zero_grad()
+    out["loss"].backward()
+    optimizer.step()
+
+    # Check generation works
+    gen = model.generate(v1[:1, :4], max_new_tokens=6, temperature=0.8)
+    assert gen.shape[1] >= 5
+
+
+def test_tokenizer_and_datasets_end_to_end(tmp_path: Path):
+    corpus = [
+        "Trí tuệ nhân tạo đang thay đổi thế giới.",
+        "Artificial intelligence is changing the world.",
+        "Mô hình ngôn ngữ nhỏ gọn nhưng mạnh mẽ.",
+        "Lightweight language models can be very powerful.",
+    ] * 25
+
+    tok_dir = tmp_path / "tok"
+    tok = train_bpe_tokenizer(corpus, tok_dir, vocab_size=512, min_frequency=1)
+    assert len(tok) <= 512
+
+    pairs_file = tmp_path / "pairs.jsonl"
+    pairs_file.write_text(
+        json.dumps({"view1": corpus[0], "view2": corpus[1]}, ensure_ascii=False) + "\n"
+        + json.dumps({"view1": corpus[2], "view2": corpus[3]}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    pairs_ds = GoodViewPairDataset(pairs_file, tok, max_len=24)
+    assert len(pairs_ds) == 2
+    sample = pairs_ds[0]
+    assert sample["view1_ids"].shape == (24,)
+
+    sft_file = tmp_path / "sft.jsonl"
+    sft_file.write_text(
+        json.dumps({"prompt": "Xin chào", "response": "Chào bạn!"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    sft_ds = SFTDataset(sft_file, tok, max_len=64)
+    sft_item = sft_ds[0]
+    assert (sft_item["labels"] == -100).any()
+    assert (sft_item["labels"] != -100).any()
+
+
+def test_colab_notebook_valid_json():
+    nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "train_colab.ipynb"
+    nb = nbformat.read(nb_path, as_version=4)
+    assert len(nb.cells) >= 6
