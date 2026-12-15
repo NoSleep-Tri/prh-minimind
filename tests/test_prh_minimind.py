@@ -35,6 +35,16 @@ def test_sigreg_distinguishes_gaussian_from_collapse():
     assert loss_collapsed > loss_iso * 10.0
 
 
+def test_sigreg_zero_gradient_at_exact_collapse():
+    # At an all-zero projection SIGReg is a saddle point with zero gradient,
+    # which is why a collapsed projector must be re-initialized (--reset_projector).
+    z = torch.zeros(16, 32, requires_grad=True)
+    loss = sigreg_loss(z)
+    loss.backward()
+    assert abs(loss.item() - 3.22) < 0.05
+    assert z.grad.abs().max().item() == 0.0
+
+
 def test_lejepa_good_views_forward_and_backward():
     cfg = PRHMiniMindConfig.preset("tiny_test")
     model = MiniMindPRH(cfg)

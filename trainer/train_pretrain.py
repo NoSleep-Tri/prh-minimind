@@ -12,6 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import torch
+import torch.nn as nn
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -113,6 +114,7 @@ def main() -> None:
     parser.add_argument("--save_every", type=int, default=500)
     parser.add_argument("--log_every", type=int, default=20)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--reset_projector", action="store_true", help="Re-init PRH projector after resume (fix collapse)")
     args = parser.parse_args()
 
     device, dtype, hw_name, backend = detect_device_and_dtype()
@@ -170,6 +172,17 @@ def main() -> None:
             optimizer.load_state_dict(ckpt["optimizer"])
         start_step = ckpt["step"]
         print(f"[pretrain] Resumed from step {start_step}")
+
+    if args.reset_projector:
+        # SIGReg has zero gradient at an exactly collapsed (all-zero) projection,
+        # so a collapsed projector cannot recover by itself. Re-initialize it.
+        with torch.no_grad():
+            for module in model.prh_projector.modules():
+                if isinstance(module, nn.Linear):
+                    module.weight.normal_(mean=0.0, std=0.02)
+                elif hasattr(module, "weight") and module.weight is not None and module.weight.dim() == 1:
+                    module.weight.fill_(1.0)
+        print("[pretrain] PRH projector re-initialized (--reset_projector)")
 
     def autocast_ctx():
         if backend == "cuda":
