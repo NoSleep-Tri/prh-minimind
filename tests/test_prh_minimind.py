@@ -94,8 +94,38 @@ def test_tokenizer_and_datasets_end_to_end(tmp_path: Path):
     assert (sft_item["labels"] == -100).any()
     assert (sft_item["labels"] != -100).any()
 
+    mono_file = tmp_path / "mono.jsonl"
+    mono_file.write_text(
+        "\n".join(json.dumps({"text": line}, ensure_ascii=False) for line in corpus[:12]),
+        encoding="utf-8",
+    )
+    packed_ds = MonolingualDataset(mono_file, tok, max_len=32, pack=True)
+    assert len(packed_ds) >= 1
+    packed_item = packed_ds[0]
+    assert packed_item["input_ids"].shape == (32,)
+    assert packed_item["attention_mask"].sum().item() == 32
+
+    unpacked_ds = MonolingualDataset(mono_file, tok, max_len=32, pack=False)
+    assert len(unpacked_ds) == 12
+
+
+def test_distillation_kl_loss():
+    from trainer.train_distill import distillation_kl_loss
+
+    torch.manual_seed(0)
+    student_logits = torch.randn(2, 10, 64, requires_grad=True)
+    teacher_logits = torch.randn(2, 10, 64)
+    labels = torch.full((2, 10), -100, dtype=torch.long)
+    labels[:, 4:] = torch.randint(0, 64, (2, 6))
+
+    kl = distillation_kl_loss(student_logits, teacher_logits, labels, temperature=2.0)
+    assert torch.isfinite(kl) and kl > 0
+    kl.backward()
+    assert student_logits.grad is not None
+
 
 def test_colab_notebook_valid_json():
     nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "train_colab.ipynb"
     nb = nbformat.read(nb_path, as_version=4)
-    assert len(nb.cells) >= 6
+    assert len(nb.cells) >= 7
+

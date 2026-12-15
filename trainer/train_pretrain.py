@@ -106,9 +106,10 @@ def main() -> None:
     parser.add_argument("--warmup_steps", type=int, default=200)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--ntp_weight", type=float, default=1.0)
-    parser.add_argument("--inv_weight", type=float, default=1.0)
+    parser.add_argument("--inv_weight", type=float, default=15.0)
     parser.add_argument("--sigreg_weight", type=float, default=0.05)
-    parser.add_argument("--mono_ratio", type=float, default=0.25, help="Fraction of steps using monolingual corpus")
+    parser.add_argument("--mono_ratio", type=float, default=0.5, help="Fraction of steps using packed monolingual corpus")
+    parser.add_argument("--no_pack", action="store_true", help="Disable sequence packing on monolingual dataset")
     parser.add_argument("--save_every", type=int, default=500)
     parser.add_argument("--log_every", type=int, default=20)
     parser.add_argument("--resume", action="store_true")
@@ -143,7 +144,8 @@ def main() -> None:
     mono_iter = None
     mono_loader = None
     if args.mono_jsonl and Path(args.mono_jsonl).exists():
-        mono_ds = MonolingualDataset(args.mono_jsonl, tok, max_len=args.max_len)
+        mono_ds = MonolingualDataset(args.mono_jsonl, tok, max_len=args.max_len, pack=not args.no_pack)
+        print(f"[pretrain] Monolingual chunks (pack={not args.no_pack}): {len(mono_ds)}")
         if len(mono_ds) >= args.batch_size:
             mono_loader = DataLoader(
                 mono_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=num_workers
