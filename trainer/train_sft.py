@@ -47,11 +47,8 @@ def main() -> None:
     ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
     config = PRHMiniMindConfig(**ckpt["config"])
     model = MiniMindPRH(config)
-    model.load_state_dict(ckpt["model"])
-    if backend == "tpu":
-        model.to(device=device, dtype=torch.bfloat16)
-    else:
-        model.to(device)
+    model.load_state_dict({k: v.float() for k, v in ckpt["model"].items()})
+    model.to(device)
 
     num_workers = 0 if backend in ("tpu", "xla") else 2
     ds = SFTDataset(args.sft_jsonl, tok, max_len=args.max_len)

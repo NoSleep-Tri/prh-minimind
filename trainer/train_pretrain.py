@@ -129,11 +129,7 @@ def main() -> None:
     config.bos_token_id = tok.bos_token_id or 1
     config.eos_token_id = tok.eos_token_id or 2
 
-    model = MiniMindPRH(config)
-    if backend == "tpu":
-        model = model.to(device=device, dtype=torch.bfloat16)
-    else:
-        model = model.to(device)
+    model = MiniMindPRH(config).to(device)
     print(f"[pretrain] Model params: {model.count_parameters() / 1e6:.2f}M")
 
     # TPU runtimes (torch_tpu / torch_xla) must use num_workers=0 to avoid libtpu lockfile conflicts
@@ -166,11 +162,8 @@ def main() -> None:
     latest_ckpt = out_dir / "latest.pt"
     if args.resume and latest_ckpt.exists():
         ckpt = torch.load(latest_ckpt, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model"])
-        if backend == "tpu":
-            model.to(device=device, dtype=torch.bfloat16)
-        else:
-            model.to(device)
+        model.load_state_dict({k: v.float() for k, v in ckpt["model"].items()})
+        model.to(device)
         if ckpt.get("optimizer"):
             optimizer.load_state_dict(ckpt["optimizer"])
         start_step = ckpt["step"]
