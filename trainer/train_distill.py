@@ -57,7 +57,8 @@ def main() -> None:
     parser.add_argument("--inv_weight", type=float, default=10.0)
     parser.add_argument("--sigreg_weight", type=float, default=0.50)
     parser.add_argument("--prh_every", type=int, default=4, help="Run PRH retention step every N optimizer steps")
-    parser.add_argument("--save_every", type=int, default=500)
+    parser.add_argument("--save_every", type=int, default=200)
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
     device, dtype, hw_name, backend = detect_device_and_dtype()
@@ -112,13 +113,31 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     config.save_json(out_dir / "config.json")
 
-    student.train()
     global_step = 0
+    latest_ckpt = out_dir / "latest.pt"
+    if args.resume and latest_ckpt.exists():
+        r_ckpt = torch.load(latest_ckpt, map_location="cpu", weights_only=False)
+        student.load_state_dict({k: v.float() for k, v in r_ckpt["model"].items()})
+        if backend in ("tpu", "xla"):
+            student = student.to(device)
+        else:
+            student = student.to(device=device, dtype=dtype)
+        if r_ckpt.get("optimizer"):
+            optimizer.load_state_dict(r_ckpt["optimizer"])
+        global_step = int(r_ckpt.get("step", 0))
+        print(f"[distill] Resumed from step {global_step}")
+
+    student.train()
     accum = 0
     t0 = time.time()
+    steps_per_epoch = max(len(loader) // args.grad_accum, 1)
+    start_epoch = (global_step // steps_per_epoch) + 1
+    skip_micro = (global_step % steps_per_epoch) * args.grad_accum
 
-    for epoch in range(1, args.epochs + 1):
-        for batch in loader:
+    for epoch in range(start_epoch, args.epochs + 1):
+        for batch_idx, batch in enumerate(loader):
+            if epoch == start_epoch and batch_idx < skip_micro:
+                continue
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
