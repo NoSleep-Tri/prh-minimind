@@ -29,10 +29,13 @@ def detect_device_and_dtype() -> tuple[torch.device, torch.dtype, str, str]:
 
     try:
         import torch_tpu  # noqa: F401
-    except ImportError:
+
+        if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+            acc = torch.accelerator.current_accelerator()
+            if acc is not None and acc.type == "tpu":
+                return torch.device("tpu"), torch.bfloat16, "TPU (torch_tpu)", "tpu"
+    except Exception:
         pass
-    if hasattr(torch, "tpu") and torch.tpu.is_available():
-        return torch.device("tpu"), torch.bfloat16, "TPU (torch_tpu)", "tpu"
 
     try:
         import torch_xla.core.xla_model as xm
