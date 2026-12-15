@@ -1,4 +1,4 @@
-"""Supervised Fine-Tuning (SFT) for MiniMind-PRH with prompt loss masking (CUDA GPU & TPU XLA)."""
+"""Supervised Fine-Tuning (SFT) for MiniMind-PRH with prompt loss masking (CUDA, torch_tpu, XLA, CPU)."""
 
 import argparse
 from contextlib import nullcontext
@@ -35,8 +35,9 @@ def main() -> None:
     parser.add_argument("--log_every", type=int, default=20)
     args = parser.parse_args()
 
-    device, dtype, hw_name, is_xla = detect_device_and_dtype()
-    print(f"[sft] Hardware: {hw_name} | device={device} | dtype={dtype} | xla={is_xla}")
+    device, dtype, hw_name, backend = detect_device_and_dtype()
+    is_xla = backend == "xla"
+    print(f"[sft] Hardware: {hw_name} | device={device} | dtype={dtype} | backend={backend}")
 
     xm = None
     if is_xla:
@@ -49,14 +50,13 @@ def main() -> None:
     model.load_state_dict(ckpt["model"])
     model.to(device)
 
+    num_workers = 0 if backend in ("tpu", "xla") else 2
     ds = SFTDataset(args.sft_jsonl, tok, max_len=args.max_len)
-    loader = DataLoader(
-        ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=0 if is_xla else 2
-    )
+    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=num_workers)
     total_steps = max((len(loader) * args.epochs) // args.grad_accum, 1)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.05)
-    use_cuda_scaler = device.type == "cuda" and dtype == torch.float16
+    use_cuda_scaler = backend == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda_scaler)
 
     out_dir = Path(args.out_dir)
@@ -64,10 +64,10 @@ def main() -> None:
     config.save_json(out_dir / "config.json")
 
     def autocast_ctx():
-        if device.type == "cuda":
+        if backend == "cuda":
             return torch.amp.autocast("cuda", dtype=dtype)
-        if is_xla:
-            return torch.amp.autocast("xla", dtype=torch.bfloat16)
+        if backend in ("tpu", "xla"):
+            return torch.amp.autocast(backend, dtype=torch.bfloat16)
         return nullcontext()
 
     model.train()
@@ -118,9 +118,9 @@ def main() -> None:
             elif is_xla:
                 xm.mark_step()
 
-        save_checkpoint(out_dir / f"sft_epoch_{epoch+1}.pt", model, optimizer, step, config, is_xla=is_xla)
+        save_checkpoint(out_dir / f"sft_epoch_{epoch+1}.pt", model, optimizer, step, config, backend=backend)
 
-    save_checkpoint(out_dir / "latest.pt", model, optimizer, step, config, is_xla=is_xla)
+    save_checkpoint(out_dir / "latest.pt", model, optimizer, step, config, backend=backend)
     print(f"[sft] Finished! Saved final checkpoint to {out_dir / 'latest.pt'}")
 
 

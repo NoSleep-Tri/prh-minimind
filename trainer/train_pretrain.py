@@ -1,4 +1,4 @@
-"""Joint Pretraining: Causal NTP + Good-View LeJEPA + SIGReg on MiniMind-PRH (CUDA GPU & TPU XLA)."""
+"""Joint Pretraining: Causal NTP + Good-View LeJEPA + SIGReg on MiniMind-PRH (CUDA, torch_tpu, XLA, CPU)."""
 
 import argparse
 from contextlib import nullcontext
@@ -20,20 +20,30 @@ from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
 
 
-def detect_device_and_dtype() -> tuple[torch.device, torch.dtype, str, bool]:
+def detect_device_and_dtype() -> tuple[torch.device, torch.dtype, str, str]:
+    """Return (device, dtype, hw_name, backend) where backend in {'cuda', 'tpu', 'xla', 'cpu'}."""
     if torch.cuda.is_available():
         name = torch.cuda.get_device_name(0)
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        return torch.device("cuda"), dtype, name, False
+        return torch.device("cuda"), dtype, name, "cuda"
+
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        pass
+    if hasattr(torch, "tpu") and torch.tpu.is_available():
+        return torch.device("tpu"), torch.bfloat16, "TPU (torch_tpu)", "tpu"
+
     try:
         import torch_xla.core.xla_model as xm
 
         dev = xm.xla_device()
         if "xla" in str(dev).lower():
-            return dev, torch.bfloat16, f"TPU ({dev})", True
+            return dev, torch.bfloat16, f"TPU ({dev})", "xla"
     except Exception:
         pass
-    return torch.device("cpu"), torch.float32, "CPU", False
+
+    return torch.device("cpu"), torch.float32, "CPU", "cpu"
 
 
 def get_lr(step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float) -> float:
@@ -51,21 +61,32 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer,
     step: int,
     config: PRHMiniMindConfig,
-    is_xla: bool = False,
+    backend: str = "cpu",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model": model.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "step": step,
-        "config": config.__dict__,
-    }
-    if is_xla:
+    if backend == "xla":
         import torch_xla.core.xla_model as xm
 
-        xm.save(payload, str(path))
+        xm.save(
+            {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "step": step,
+                "config": config.__dict__,
+            },
+            str(path),
+        )
     else:
-        torch.save(payload, path)
+        cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        torch.save(
+            {
+                "model": cpu_state,
+                "optimizer": optimizer.state_dict() if backend != "tpu" else {},
+                "step": step,
+                "config": config.__dict__,
+            },
+            path,
+        )
 
 
 def main() -> None:
@@ -90,8 +111,9 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
-    device, dtype, hw_name, is_xla = detect_device_and_dtype()
-    print(f"[pretrain] Hardware: {hw_name} | device={device} | dtype={dtype} | xla={is_xla}")
+    device, dtype, hw_name, backend = detect_device_and_dtype()
+    is_xla = backend == "xla"
+    print(f"[pretrain] Hardware: {hw_name} | device={device} | dtype={dtype} | backend={backend}")
 
     xm = None
     if is_xla:
@@ -107,7 +129,8 @@ def main() -> None:
     model = MiniMindPRH(config).to(device)
     print(f"[pretrain] Model params: {model.count_parameters() / 1e6:.2f}M")
 
-    num_workers = 0 if is_xla else 2
+    # TPU runtimes (torch_tpu / torch_xla) must use num_workers=0 to avoid libtpu lockfile conflicts
+    num_workers = 0 if backend in ("tpu", "xla") else 2
     pairs_ds = GoodViewPairDataset(args.pairs_jsonl, tok, max_len=args.max_len)
     pairs_loader = DataLoader(
         pairs_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=num_workers
@@ -125,7 +148,7 @@ def main() -> None:
             mono_iter = iter(mono_loader)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
-    use_cuda_scaler = device.type == "cuda" and dtype == torch.float16
+    use_cuda_scaler = backend == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda_scaler)
 
     out_dir = Path(args.out_dir)
@@ -138,15 +161,16 @@ def main() -> None:
         ckpt = torch.load(latest_ckpt, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"])
         model.to(device)
-        optimizer.load_state_dict(ckpt["optimizer"])
+        if ckpt.get("optimizer"):
+            optimizer.load_state_dict(ckpt["optimizer"])
         start_step = ckpt["step"]
         print(f"[pretrain] Resumed from step {start_step}")
 
     def autocast_ctx():
-        if device.type == "cuda":
+        if backend == "cuda":
             return torch.amp.autocast("cuda", dtype=dtype)
-        if is_xla:
-            return torch.amp.autocast("xla", dtype=torch.bfloat16)
+        if backend in ("tpu", "xla"):
+            return torch.amp.autocast(backend, dtype=torch.bfloat16)
         return nullcontext()
 
     model.train()
@@ -231,7 +255,7 @@ def main() -> None:
             )
 
         if (step + 1) % args.save_every == 0 or (step + 1) == args.total_steps:
-            save_checkpoint(latest_ckpt, model, optimizer, step + 1, config, is_xla=is_xla)
+            save_checkpoint(latest_ckpt, model, optimizer, step + 1, config, backend=backend)
             print(f"[pretrain] Saved checkpoint at step {step+1}")
 
 
