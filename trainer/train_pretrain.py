@@ -201,9 +201,13 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
         last_out = None
         last_is_mono = False
+        is_log_step = (step + 1) % args.log_every == 0 or step == start_step
+        n_mono = int(round(args.grad_accum * args.mono_ratio)) if mono_iter is not None else 0
+        stats = {"mono_ntp": [], "pair_ntp": [], "inv": [], "sigreg": []}
 
         for micro in range(args.grad_accum):
-            use_mono = mono_iter is not None and ((step + micro) % 4 == 0) and (args.mono_ratio > 0)
+            # Spread n_mono monolingual micro-batches evenly across grad_accum slots
+            use_mono = n_mono > 0 and (micro * n_mono) // args.grad_accum != ((micro + 1) * n_mono) // args.grad_accum
             if use_mono:
                 try:
                     batch = next(mono_iter)
@@ -249,6 +253,13 @@ def main() -> None:
 
             last_out = out
             last_is_mono = use_mono
+            if is_log_step:
+                if use_mono:
+                    stats["mono_ntp"].append(out["ntp_loss"].item())
+                else:
+                    stats["pair_ntp"].append(out["ntp_loss"].item())
+                    stats["inv"].append(out["inv_loss"].item())
+                    stats["sigreg"].append(out["sigreg_loss"].item())
 
         if use_cuda_scaler:
             scaler.unscale_(optimizer)
@@ -264,15 +275,17 @@ def main() -> None:
             if backend == "tpu" and hasattr(torch, "accelerator"):
                 torch.accelerator.synchronize()
 
-        if (step + 1) % args.log_every == 0 or step == start_step:
+        if is_log_step:
             dt = time.time() - t0
-            loss_val = last_out["loss"].item()
-            ntp_val = last_out["ntp_loss"].item()
-            inv_val = 0.0 if last_is_mono else last_out["inv_loss"].item()
-            sr_val = last_out["sigreg_loss"].item()
+
+            def _avg(xs: list[float]) -> float:
+                return sum(xs) / len(xs) if xs else float("nan")
+
             print(
-                f"step {step+1}/{args.total_steps} | loss={loss_val:.4f} "
-                f"(ntp={ntp_val:.4f}, inv={inv_val:.4f}, sigreg={sr_val:.4f}) "
+                f"step {step+1}/{args.total_steps} | "
+                f"ntp_mono={_avg(stats['mono_ntp']):.4f} (n={len(stats['mono_ntp'])}) "
+                f"ntp_pair={_avg(stats['pair_ntp']):.4f} (n={len(stats['pair_ntp'])}) | "
+                f"inv={_avg(stats['inv']):.4f} sigreg={_avg(stats['sigreg']):.4f} "
                 f"| lr={lr:.2e} | {dt:.1f}s"
             )
 
