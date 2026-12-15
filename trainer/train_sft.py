@@ -1,6 +1,7 @@
-"""Supervised Fine-Tuning (SFT) for MiniMind-PRH with prompt loss masking."""
+"""Supervised Fine-Tuning (SFT) for MiniMind-PRH with prompt loss masking (CUDA GPU & TPU XLA)."""
 
 import argparse
+from contextlib import nullcontext
 import sys
 import time
 from pathlib import Path
@@ -34,25 +35,40 @@ def main() -> None:
     parser.add_argument("--log_every", type=int, default=20)
     args = parser.parse_args()
 
-    device, dtype, hw_name = detect_device_and_dtype()
-    print(f"[sft] Hardware: {hw_name} | device={device} | dtype={dtype}")
+    device, dtype, hw_name, is_xla = detect_device_and_dtype()
+    print(f"[sft] Hardware: {hw_name} | device={device} | dtype={dtype} | xla={is_xla}")
+
+    xm = None
+    if is_xla:
+        import torch_xla.core.xla_model as xm  # type: ignore
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
-    ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
+    ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
     config = PRHMiniMindConfig(**ckpt["config"])
-    model = MiniMindPRH(config).to(device)
+    model = MiniMindPRH(config)
     model.load_state_dict(ckpt["model"])
+    model.to(device)
 
     ds = SFTDataset(args.sft_jsonl, tok, max_len=args.max_len)
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=2)
+    loader = DataLoader(
+        ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=0 if is_xla else 2
+    )
     total_steps = max((len(loader) * args.epochs) // args.grad_accum, 1)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.05)
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and dtype == torch.float16))
+    use_cuda_scaler = device.type == "cuda" and dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_cuda_scaler)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     config.save_json(out_dir / "config.json")
+
+    def autocast_ctx():
+        if device.type == "cuda":
+            return torch.amp.autocast("cuda", dtype=dtype)
+        if is_xla:
+            return torch.amp.autocast("xla", dtype=torch.bfloat16)
+        return nullcontext()
 
     model.train()
     step = 0
@@ -64,19 +80,32 @@ def main() -> None:
             mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
 
-            with torch.amp.autocast(device.type, dtype=dtype, enabled=(device.type == "cuda")):
+            with autocast_ctx():
                 out = model.forward_monolingual(ids, mask, labels=labels, sigreg_weight=args.sigreg_weight)
                 loss = out["loss"] / args.grad_accum
-            scaler.scale(loss).backward()
+
+            if use_cuda_scaler:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
 
             if (idx + 1) % args.grad_accum == 0 or (idx + 1) == len(loader):
                 lr = get_lr(step, max(total_steps // 10, 1), total_steps, args.lr, args.lr * 0.1)
                 for pg in optimizer.param_groups:
                     pg["lr"] = lr
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(optimizer)
-                scaler.update()
+
+                if use_cuda_scaler:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                elif is_xla:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    xm.optimizer_step(optimizer, barrier=True)
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+
                 optimizer.zero_grad(set_to_none=True)
                 step += 1
 
@@ -86,10 +115,12 @@ def main() -> None:
                         f"loss={out['loss'].item():.4f} (ntp={out['ntp_loss'].item():.4f}, "
                         f"sigreg={out['sigreg_loss'].item():.4f}) | {time.time()-t0:.1f}s"
                     )
+            elif is_xla:
+                xm.mark_step()
 
-        save_checkpoint(out_dir / f"sft_epoch_{epoch+1}.pt", model, optimizer, step, config)
+        save_checkpoint(out_dir / f"sft_epoch_{epoch+1}.pt", model, optimizer, step, config, is_xla=is_xla)
 
-    save_checkpoint(out_dir / "latest.pt", model, optimizer, step, config)
+    save_checkpoint(out_dir / "latest.pt", model, optimizer, step, config, is_xla=is_xla)
     print(f"[sft] Finished! Saved final checkpoint to {out_dir / 'latest.pt'}")
 
 

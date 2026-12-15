@@ -197,12 +197,12 @@ class MiniMindPRH(nn.Module):
     def _build_causal_pad_mask(
         self, attention_mask: Optional[torch.Tensor], seq_len: int, device: torch.device, dtype: torch.dtype
     ) -> Optional[torch.Tensor]:
-        if attention_mask is None or bool(attention_mask.all()):
+        if attention_mask is None:
             return None
         # Causal mask [1, 1, L, L]
         causal = torch.triu(torch.full((seq_len, seq_len), float("-inf"), device=device, dtype=dtype), diagonal=1)
         # Key padding mask [B, 1, 1, L]
-        pad_mask = (1.0 - attention_mask.to(dtype)).masked_fill(attention_mask == 0, float("-inf"))
+        pad_mask = torch.where(attention_mask == 0, float("-inf"), 0.0).to(dtype=dtype)
         pad_mask = pad_mask.unsqueeze(1).unsqueeze(2)
         return causal.unsqueeze(0).unsqueeze(0) + pad_mask
 
