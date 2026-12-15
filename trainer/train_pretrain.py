@@ -107,7 +107,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--ntp_weight", type=float, default=1.0)
     parser.add_argument("--inv_weight", type=float, default=15.0)
-    parser.add_argument("--sigreg_weight", type=float, default=0.05)
+    parser.add_argument("--sigreg_weight", type=float, default=0.75)
     parser.add_argument("--mono_ratio", type=float, default=0.5, help="Fraction of steps using packed monolingual corpus")
     parser.add_argument("--no_pack", action="store_true", help="Disable sequence packing on monolingual dataset")
     parser.add_argument("--save_every", type=int, default=500)

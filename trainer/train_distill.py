@@ -55,7 +55,7 @@ def main() -> None:
     parser.add_argument("--kl_alpha", type=float, default=0.5, help="Weight on white-box KL when --teacher_ckpt is set")
     parser.add_argument("--temperature", type=float, default=2.0)
     parser.add_argument("--inv_weight", type=float, default=10.0)
-    parser.add_argument("--sigreg_weight", type=float, default=0.05)
+    parser.add_argument("--sigreg_weight", type=float, default=0.50)
     parser.add_argument("--prh_every", type=int, default=4, help="Run PRH retention step every N optimizer steps")
     parser.add_argument("--save_every", type=int, default=500)
     args = parser.parse_args()
