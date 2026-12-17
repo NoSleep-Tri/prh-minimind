@@ -213,6 +213,65 @@ def test_agent_sft_and_server_helpers(tmp_path: Path):
     assert isinstance(reply, str)
 
 
+def test_chess_prepare_and_eval(tmp_path: Path):
+    import zipfile
+    from eval.eval_chess import evaluate_chess_split
+    from scripts.prepare_chess_data import prepare_chess_datasets
+
+    pgn_content = '''[Event "Live Chess"]
+[White "Opponent1"]
+[Black "Tribui27"]
+[Result "0-1"]
+[ECO "B01"]
+
+1. e4 d5 2. exd5 Qxd5 3. Nc3 Qa5 0-1
+
+[Event "Live Chess"]
+[White "Tribui27"]
+[Black "Opponent2"]
+[Result "0-1"]
+[ECO "C20"]
+
+1. e4 e5 2. Qh5 Nc6 0-1
+
+[Event "Live Chess"]
+[White "Tribui27"]
+[Black "Opponent3"]
+[Result "1-0"]
+[ECO "C25"]
+
+1. e4 e5 2. Nc3 Nf6 1-0
+'''
+    zip_path = tmp_path / "test_chess.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("games.pgn", pgn_content)
+
+    out_dir = tmp_path / "chess_out"
+    stats = prepare_chess_datasets(
+        zip_path,
+        out_dir,
+        player="Tribui27",
+        result_filter="win_draw",
+        val_games_ratio=0.34,
+    )
+    # 2 winning/drawing games for Tribui27 (3 black moves + 2 white moves = 5 total)
+    assert stats["games_used"] == 2
+    assert stats["train_samples"] + stats["val_samples"] == 5
+    assert stats["good_view_pairs"] >= 5
+
+    train_rows = [json.loads(l) for l in Path(stats["train_path"]).read_text(encoding="utf-8").splitlines() if l.strip()]
+    val_rows = [json.loads(l) for l in Path(stats["val_path"]).read_text(encoding="utf-8").splitlines() if l.strip()]
+    corpus = [r["prompt"] + " " + r["response"] for r in train_rows + val_rows] * 10
+    tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)
+
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    cfg.vocab_size = len(tok)
+    model = MiniMindPRH(cfg).eval()
+    res = evaluate_chess_split(model, tok, stats["val_path"], torch.device("cpu"), max_samples=5)
+    assert res["n"] == len(val_rows)
+    assert 0.0 <= res["ranked_top1"] <= 1.0
+
+
 def test_colab_notebook_valid_json():
     nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "train_colab.ipynb"
     nb = nbformat.read(nb_path, as_version=4)
