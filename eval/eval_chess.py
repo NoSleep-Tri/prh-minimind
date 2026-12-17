@@ -1,7 +1,8 @@
-"""Evaluate MiniMind-PRH on Chess style prediction (FEN -> move_uci) and Chess PRH Retrieval."""
+"""Evaluate MiniMind-PRH on Chess style (with adaptive <think>...</think>) and Chess PRH Retrieval."""
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +20,22 @@ from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
 from scripts.prepare_chess_data import CHESS_SYSTEM_PROMPT, format_chess_prompt
 
+UCI_RE = re.compile(r"\b([a-h][1-8][a-h][1-8][qrbn]?)\b")
+THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+def extract_think_and_move(raw_text: str) -> tuple[str, str]:
+    """Extract (think_text, move_uci) from `<think>...</think>\\n<uci>` output."""
+    text = (raw_text or "").strip()
+    m_think = THINK_BLOCK_RE.search(text)
+    think_text = m_think.group(1).strip() if m_think else ""
+    after = text[m_think.end() :].strip() if m_think else text
+
+    # Prefer UCI right after </think>; otherwise take last UCI token in text
+    uci_matches = UCI_RE.findall(after) or UCI_RE.findall(text)
+    move_uci = uci_matches[-1] if uci_matches else (after.split()[0] if after.split() else "")
+    return think_text, move_uci
+
 
 def _extract_fen_from_prompt(prompt: str) -> str | None:
     for line in prompt.splitlines():
@@ -35,30 +52,32 @@ def predict_chess_move(
     device: torch.device,
     eco: str = "",
     include_legal: bool = True,
-) -> tuple[str, list[tuple[str, float]]]:
-    """Generate a move greedily and also rank all legal moves by log-likelihood."""
+    max_new_tokens: int = 128,
+) -> tuple[str, str, list[tuple[str, float]]]:
+    """Generate `<think>...</think>\\n<uci>` greedily and rank legal moves conditioned on think trace."""
     prompt_body = format_chess_prompt(board, eco=eco, include_legal=include_legal)
     full_prompt = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{prompt_body}<|assistant|>"
     prompt_ids = tok(full_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
 
     out_ids = model.generate(
         prompt_ids,
-        max_new_tokens=8,
+        max_new_tokens=max_new_tokens,
         temperature=0.0,
-        repetition_penalty=1.0,
+        repetition_penalty=1.05,
     )
-    gen_text = tok.decode(out_ids[0, prompt_ids.shape[1] :], skip_special_tokens=True).strip()
-    gen_parts = gen_text.split()
-    gen_move = gen_parts[0] if gen_parts else ""
+    raw_gen = tok.decode(out_ids[0, prompt_ids.shape[1] :], skip_special_tokens=True).strip()
+    think_text, gen_move = extract_think_and_move(raw_gen)
 
     legal_moves = sorted(m.uci() for m in board.legal_moves)
     if not legal_moves:
-        return gen_move, []
+        return think_text, gen_move, []
 
+    prefix = f"{full_prompt}<think>{think_text}</think>\n" if think_text else full_prompt
+    prefix_ids = tok(prefix, add_special_tokens=False)["input_ids"]
+    p_len = len(prefix_ids)
     eos = tok.eos_token or ""
-    p_len = prompt_ids.shape[1]
     cand_seqs = [
-        tok(f"{full_prompt}{uci}{eos}", add_special_tokens=False)["input_ids"]
+        tok(f"{prefix}{uci}{eos}", add_special_tokens=False)["input_ids"]
         for uci in legal_moves
     ]
     max_seq = max(len(s) for s in cand_seqs)
@@ -74,13 +93,12 @@ def predict_chess_move(
 
     scored: list[tuple[str, float]] = []
     for i, (uci, seq) in enumerate(zip(legal_moves, cand_seqs)):
-        # Score tokens belonging to move + eos (positions p_len .. len(seq)-1)
         target_pos = range(max(p_len - 1, 0), len(seq) - 1)
         score = sum(log_probs[i, pos, seq[pos + 1]].item() for pos in target_pos)
         scored.append((uci, score))
 
     scored.sort(key=lambda x: x[1], reverse=True)
-    return gen_move, scored
+    return think_text, gen_move, scored
 
 
 def evaluate_chess_split(
@@ -88,7 +106,7 @@ def evaluate_chess_split(
     tok,
     val_jsonl: str | Path,
     device: torch.device,
-    max_samples: int = 200,
+    max_samples: int = 120,
     include_legal: bool = True,
 ) -> dict[str, float]:
     rows = []
@@ -102,12 +120,24 @@ def evaluate_chess_split(
 
     total = len(rows)
     if total == 0:
-        return {"n": 0.0, "gen_legal": 0.0, "gen_top1": 0.0, "ranked_top1": 0.0, "ranked_top3": 0.0}
+        return {
+            "n": 0.0,
+            "gen_legal": 0.0,
+            "gen_top1": 0.0,
+            "ranked_top1": 0.0,
+            "ranked_top3": 0.0,
+            "think_rate": 0.0,
+            "simple_think_chars": 0.0,
+            "complex_think_chars": 0.0,
+        }
 
     gen_legal = 0
     gen_top1 = 0
     ranked_top1 = 0
     ranked_top3 = 0
+    think_ok = 0
+    simple_lens: list[int] = []
+    complex_lens: list[int] = []
 
     for row in rows:
         fen = _extract_fen_from_prompt(row["prompt"])
@@ -119,12 +149,19 @@ def evaluate_chess_split(
             if line.startswith("ECO: "):
                 eco = line[5:].strip()
                 break
-        target = row["response"].strip()
+        _, target = extract_think_and_move(row["response"])
         legal_set = {m.uci() for m in board.legal_moves}
 
-        gen_move, ranked = predict_chess_move(
+        think_text, gen_move, ranked = predict_chess_move(
             model, tok, board, device, eco=eco, include_legal=include_legal
         )
+        if think_text:
+            think_ok += 1
+        if board.is_check() or sum(1 for m in board.legal_moves if board.is_capture(m)) >= 4:
+            complex_lens.append(len(think_text))
+        elif board.legal_moves.count() <= 16 or board.ply() <= 6:
+            simple_lens.append(len(think_text))
+
         if gen_move in legal_set:
             gen_legal += 1
         if gen_move == target:
@@ -141,16 +178,19 @@ def evaluate_chess_split(
         "gen_top1": gen_top1 / total,
         "ranked_top1": ranked_top1 / total,
         "ranked_top3": ranked_top3 / total,
+        "think_rate": think_ok / total,
+        "simple_think_chars": (sum(simple_lens) / len(simple_lens)) if simple_lens else 0.0,
+        "complex_think_chars": (sum(complex_lens) / len(complex_lens)) if complex_lens else 0.0,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate MiniMind-PRH Chess Style")
+    parser = argparse.ArgumentParser(description="Evaluate MiniMind-PRH Chess Style + Adaptive Thinking")
     parser.add_argument("--ckpt", type=str, required=True)
     parser.add_argument("--tokenizer_dir", type=str, required=True)
     parser.add_argument("--val_jsonl", type=str, default=None)
     parser.add_argument("--pairs_jsonl", type=str, default=None)
-    parser.add_argument("--max_samples", type=int, default=200)
+    parser.add_argument("--max_samples", type=int, default=120)
     parser.add_argument("--no_legal_hint", action="store_true")
     parser.add_argument("--fen", type=str, default=None, help="Optional single FEN to predict")
     args = parser.parse_args()
@@ -176,16 +216,27 @@ def main() -> None:
             f"Legal={res['gen_legal']*100:.1f}% | "
             f"GenTop1={res['gen_top1']*100:.1f}% | "
             f"RankedTop1={res['ranked_top1']*100:.1f}% | "
-            f"RankedTop3={res['ranked_top3']*100:.1f}%"
+            f"RankedTop3={res['ranked_top3']*100:.1f}% | "
+            f"ThinkRate={res['think_rate']*100:.1f}% | "
+            f"ThinkChars(Simple={res['simple_think_chars']:.0f}, Complex={res['complex_think_chars']:.0f})"
         )
 
-    # Demo against White opening 1. e4 (Tribui27 favorite: Scandinavian 1... d5!)
-    demo_fen = args.fen or "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
-    board = chess.Board(demo_fen)
-    gen_move, ranked = predict_chess_move(model, tok, board, device, include_legal=include_legal)
-    print(f"\n[FEN]: {demo_fen}")
-    print(f"[Greedy Move]: {gen_move}")
-    print(f"[Top-5 Legal]: {[(m, round(s, 3)) for m, s in ranked[:5]]}")
+    demos = (
+        [("Custom FEN", args.fen, "")]
+        if args.fen
+        else [
+            ("Simple Opening (1. e4)", "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1", "B01"),
+            ("Complex Tactical (In Check / Captures)", "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 8", "C50"),
+        ]
+    )
+    for label, fen, eco in demos:
+        board = chess.Board(fen)
+        think_text, gen_move, ranked = predict_chess_move(model, tok, board, device, eco=eco, include_legal=include_legal)
+        print(f"\n=== {label} ===")
+        print(f"[FEN]: {fen}")
+        print(f"[Think]: {think_text or '(none)'}")
+        print(f"[Greedy Move]: {gen_move}")
+        print(f"[Top-5 Legal]: {[(m, round(s, 3)) for m, s in ranked[:5]]}")
 
 
 if __name__ == "__main__":

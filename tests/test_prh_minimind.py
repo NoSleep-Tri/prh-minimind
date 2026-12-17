@@ -215,7 +215,7 @@ def test_agent_sft_and_server_helpers(tmp_path: Path):
 
 def test_chess_prepare_and_eval(tmp_path: Path):
     import zipfile
-    from eval.eval_chess import evaluate_chess_split
+    from eval.eval_chess import evaluate_chess_split, extract_think_and_move
     from scripts.prepare_chess_data import prepare_chess_datasets
 
     pgn_content = '''[Event "Live Chess"]
@@ -224,7 +224,7 @@ def test_chess_prepare_and_eval(tmp_path: Path):
 [Result "0-1"]
 [ECO "B01"]
 
-1. e4 d5 2. exd5 Qxd5 3. Nc3 Qa5 0-1
+1. e4 {[%clk 0:10:00]} d5 {[%clk 0:09:59]} 2. exd5 {[%clk 0:09:55]} Qxd5 {[%clk 0:09:30]} 3. Nc3 {[%clk 0:09:50]} Qa5 {[%clk 0:09:20]} 0-1
 
 [Event "Live Chess"]
 [White "Tribui27"]
@@ -232,7 +232,7 @@ def test_chess_prepare_and_eval(tmp_path: Path):
 [Result "0-1"]
 [ECO "C20"]
 
-1. e4 e5 2. Qh5 Nc6 0-1
+1. e4 {[%clk 0:10:00]} e5 {[%clk 0:09:59]} 2. Qh5 {[%clk 0:09:40]} Nc6 {[%clk 0:09:55]} 0-1
 
 [Event "Live Chess"]
 [White "Tribui27"]
@@ -240,7 +240,7 @@ def test_chess_prepare_and_eval(tmp_path: Path):
 [Result "1-0"]
 [ECO "C25"]
 
-1. e4 e5 2. Nc3 Nf6 1-0
+1. e4 {[%clk 0:10:00]} e5 {[%clk 0:09:59]} 2. Nc3 {[%clk 0:09:58]} Nf6 {[%clk 0:09:56]} 1-0
 '''
     zip_path = tmp_path / "test_chess.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
@@ -251,16 +251,20 @@ def test_chess_prepare_and_eval(tmp_path: Path):
         zip_path,
         out_dir,
         player="Tribui27",
-        result_filter="win_draw",
+        result_filter="all",
         val_games_ratio=0.34,
     )
-    # 2 winning/drawing games for Tribui27 (3 black moves + 2 white moves = 5 total)
-    assert stats["games_used"] == 2
-    assert stats["train_samples"] + stats["val_samples"] == 5
-    assert stats["good_view_pairs"] >= 5
+    # All 3 games for Tribui27 (3 + 2 + 2 = 7 moves across wins and losses)
+    assert stats["games_used"] == 3
+    assert stats["train_samples"] + stats["val_samples"] == 7
+    assert stats["budgets"]["fast"] >= 1 and stats["budgets"]["deep"] >= 1
 
     train_rows = [json.loads(l) for l in Path(stats["train_path"]).read_text(encoding="utf-8").splitlines() if l.strip()]
     val_rows = [json.loads(l) for l in Path(stats["val_path"]).read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert all("<think>" in r["response"] and "</think>" in r["response"] for r in train_rows)
+    th, mv = extract_think_and_move("<think>Thế cờ đơn giản.</think>\nd7d5")
+    assert th == "Thế cờ đơn giản." and mv == "d7d5"
+
     corpus = [r["prompt"] + " " + r["response"] for r in train_rows + val_rows] * 10
     tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)
 
