@@ -206,6 +206,7 @@ def prepare_chess_datasets(
     include_legal: bool = True,
     use_think: bool = True,
     max_pairs: int = 16000,
+    max_games: int = 0,
     seed: int = 42,
 ) -> dict[str, Path | int | dict[str, int]]:
     """Parse chess archive/PGN/JSONL into train/val SFT JSONL (with adaptive <think>) + PRH good_views."""
@@ -225,6 +226,8 @@ def prepare_chess_datasets(
         pgn_io = io.StringIO(pgn_text)
         target = player.strip().lower()
         while True:
+            if max_games > 0 and len(game_samples) >= max_games:
+                break
             game = chess.pgn.read_game(pgn_io)
             if game is None:
                 break
@@ -253,7 +256,10 @@ def prepare_chess_datasets(
                 board = node.board()
                 move = nxt.move
                 cur_clk = nxt.clock()
-                is_target_turn = player_color is None or board.turn == player_color
+                if player_color is not None:
+                    is_target_turn = board.turn == player_color
+                else:
+                    is_target_turn = _player_matches_filter(result, board.turn, result_filter)
 
                 think_sec: Optional[float] = None
                 if is_target_turn and cur_clk is not None:
@@ -369,6 +375,7 @@ def main() -> None:
     parser.add_argument("--no_legal_hint", action="store_true", help="Omit Legal UCI move list from prompt")
     parser.add_argument("--no_think", action="store_true", help="Disable <think>...</think> reasoning traces")
     parser.add_argument("--max_pairs", type=int, default=16000)
+    parser.add_argument("--max_games", type=int, default=0, help="0 = process all games")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -381,6 +388,7 @@ def main() -> None:
         include_legal=not args.no_legal_hint,
         use_think=not args.no_think,
         max_pairs=args.max_pairs,
+        max_games=args.max_games,
         seed=args.seed,
     )
     print(

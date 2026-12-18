@@ -972,6 +972,8 @@ def main() -> None:
     parser.add_argument("--init_from", type=str, required=True, help="Starting checkpoint (e.g. chess_tribui27_64m_v2/latest.pt)")
     parser.add_argument("--out_dir", type=str, required=True)
     parser.add_argument("--anchor_jsonl", type=str, default=None, help="Original Tribui27 chess_train.jsonl to preserve human style")
+    parser.add_argument("--endgame_jsonl", type=str, default=None, help="Optional GM endgame SFT JSONL for conversion training")
+    parser.add_argument("--endgame_ratio", type=float, default=0.40, help="Fraction of endgame seeds/anchors when --endgame_jsonl is set")
     parser.add_argument("--val_jsonl", type=str, default=None, help="Fixed chess_val.jsonl for clean validation every N rounds")
     parser.add_argument("--pairs_jsonl", type=str, default=None, help="chess_good_views.jsonl for PRH alignment retention")
     parser.add_argument("--stockfish", type=str, default=None, help="Path to Stockfish executable")
@@ -1070,7 +1072,15 @@ def main() -> None:
 
     start_round = int(rl_state["round"])
     anchor_rows = load_jsonl(Path(args.anchor_jsonl), limit=8000) if args.anchor_jsonl else []
+    endgame_rows = load_jsonl(Path(args.endgame_jsonl), limit=8000) if args.endgame_jsonl else []
     seed_fens = load_seed_fens(anchor_rows)
+    endgame_fens = load_seed_fens(endgame_rows)
+    if endgame_fens and seed_fens:
+        n_eg = max(1, int(round(len(seed_fens) * args.endgame_ratio / max(1.0 - args.endgame_ratio, 0.1))))
+        eg_sample = [endgame_fens[i % len(endgame_fens)] for i in range(n_eg)]
+        seed_fens = seed_fens + eg_sample
+    elif endgame_fens:
+        seed_fens = endgame_fens
     val_boards = load_val_boards(args.val_jsonl, max_samples=args.val_samples)
 
     replay_sft = load_jsonl(replay_path) if args.resume else []
@@ -1094,7 +1104,7 @@ def main() -> None:
     print(
         f"[chess-rl] Loaded ckpt={load_path} | start_round={start_round} | "
         f"replay={len(replay_sft)} | pref_replay={len(replay_pref)} | "
-        f"anchor={len(anchor_rows)} | val_fixed={len(val_boards)}"
+        f"anchor={len(anchor_rows)} | endgame={len(endgame_rows)} | val_fixed={len(val_boards)}"
     )
 
     num_workers = 0 if backend in ("tpu", "xla") else 2
@@ -1140,13 +1150,26 @@ def main() -> None:
                 harvest_temp=args.harvest_temp,
             )
 
-            # 5-round prioritized replay (70% blunder/mistake/illegal) + ~20% Tribui27 SFT anchor
+            # 5-round prioritized replay (70% blunder/mistake/illegal) + ~20% Tribui27/GM-Endgame SFT anchor
             hist_quota = min(len(replay_sft), max(args.train_samples_per_round // 2, 48))
             hist_pick = sample_prioritized_replay(replay_sft, hist_quota, rng, priority_ratio=0.70)
             rl_part = new_sft + hist_pick
             anchor_target = int(round(len(rl_part) * args.anchor_ratio / max(1.0 - args.anchor_ratio, 0.1)))
-            anchor_quota = min(len(anchor_rows), max(anchor_target, 24)) if anchor_rows else 0
-            anchor_pick = rng.sample(anchor_rows, anchor_quota) if anchor_quota > 0 else []
+            total_anchor_pool = len(anchor_rows) + len(endgame_rows)
+            anchor_quota = min(total_anchor_pool, max(anchor_target, 24)) if total_anchor_pool > 0 else 0
+            if endgame_rows and anchor_rows:
+                n_eg_anchor = min(len(endgame_rows), int(round(anchor_quota * args.endgame_ratio)))
+                n_sty_anchor = min(len(anchor_rows), anchor_quota - n_eg_anchor)
+                anchor_pick = (
+                    (rng.sample(anchor_rows, n_sty_anchor) if n_sty_anchor > 0 else [])
+                    + (rng.sample(endgame_rows, n_eg_anchor) if n_eg_anchor > 0 else [])
+                )
+            elif endgame_rows:
+                anchor_pick = rng.sample(endgame_rows, min(len(endgame_rows), anchor_quota))
+            elif anchor_rows:
+                anchor_pick = rng.sample(anchor_rows, min(len(anchor_rows), anchor_quota))
+            else:
+                anchor_pick = []
             round_train_sft = rl_part + anchor_pick
             rng.shuffle(round_train_sft)
 

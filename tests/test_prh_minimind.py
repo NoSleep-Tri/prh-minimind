@@ -281,6 +281,22 @@ def test_chess_prepare_and_eval(tmp_path: Path):
     end_board = play_self_demo(model, tok, torch.device("cpu"), plies=2)
     assert len(end_board.move_stack) == 2
 
+    # Winning-side filter when player="" (e.g., gm_endgames.pgn)
+    eg_pgn = '''[Event "GM Endgame"]
+[White "Hikaru"]
+[Black "Opp"]
+[Result "1-0"]
+[FEN "8/p2rkpR1/1p4p1/7p/1P2p2P/1N4P1/P4PK1/8 w - - 0 38"]
+[SetUp "1"]
+
+38. Rg8 Rc7 39. Ra8 1-0
+'''
+    eg_zip = tmp_path / "eg.zip"
+    with zipfile.ZipFile(eg_zip, "w") as zf:
+        zf.writestr("gm_endgames.pgn", eg_pgn)
+    eg_stats = prepare_chess_datasets(eg_zip, tmp_path / "eg_out", player="", result_filter="win", val_games_ratio=0.0)
+    assert eg_stats["train_samples"] == 2  # only White's winning moves (38. Rg8, 39. Ra8)
+
 
 def test_colab_notebook_valid_json():
     nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "train_colab.ipynb"
