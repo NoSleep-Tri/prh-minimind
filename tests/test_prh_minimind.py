@@ -376,3 +376,120 @@ def test_chess_web_lookahead_and_actions(tmp_path: Path):
         model, tok, torch.device("cpu"), {"action": "ai_move", "fen": hm["fen"], "anti_blunder": True}
     )
     assert am["error"] == "" and am["turn"] == "w" and am["ai_move"] in hm["legal_moves"]
+
+
+def test_chess_rl_round_and_losses(tmp_path: Path):
+    import random
+    import chess
+    from trainer.train_chess_rl import (
+        PreferencePairDataset,
+        WeightedSFTDataset,
+        build_teacher_rl_sample,
+        harvest_and_grade_round,
+        preference_margin_loss,
+        train_rl_round,
+        weighted_sft_loss,
+    )
+
+    class _DummyTeacher:
+        def evaluate_move(self, board: chess.Board, student_move: chess.Move, depth: int = 10, multipv: int = 3):
+            legal = sorted(board.legal_moves, key=lambda m: m.uci())
+            best = legal[0]
+            cp_loss = 0 if student_move == best else 250
+            return {
+                "best_move": best,
+                "best_cp": 50,
+                "student_cp": 50 - cp_loss,
+                "cp_loss": cp_loss,
+                "multipv": [(m, 50 - idx * 40) for idx, m in enumerate(legal[:multipv])],
+                "refutation_san": "Qxd4" if cp_loss >= 200 else "",
+            }
+
+        def choose_sparring_move(self, board: chess.Board, depth: int = 4, skill_level: int = 4) -> chess.Move:
+            return sorted(board.legal_moves, key=lambda m: m.uci())[0]
+
+    board = chess.Board("r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 8")
+    rng = random.Random(7)
+    sft_rec, pref_rec = build_teacher_rl_sample(
+        board,
+        "C50",
+        chess.Move.from_uci("c4e6"),
+        {
+            "best_move": chess.Move.from_uci("f1e1"),
+            "best_cp": 40,
+            "student_cp": -280,
+            "cp_loss": 320,
+            "multipv": [(chess.Move.from_uci("f1e1"), 40)],
+            "refutation_san": "fxe6",
+        },
+        rng,
+    )
+    assert "fxe6" in sft_rec["response"] and sft_rec["response"].endswith("f1e1")
+    assert pref_rec is not None and pref_rec["lose_response"].endswith("c4e6")
+
+    corpus = [sft_rec["prompt"] + " " + sft_rec["response"], pref_rec["lose_response"]] * 10
+    tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    cfg.vocab_size = len(tok)
+    model = MiniMindPRH(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+
+    new_sft, new_pref, h_stats = harvest_and_grade_round(
+        model=model,
+        tok=tok,
+        device=torch.device("cpu"),
+        teacher=_DummyTeacher(),
+        seed_fens=[(board.fen(), "C50")],
+        games_per_round=2,
+        max_plies=4,
+        positions_cap=6,
+        teacher_depth=6,
+        teacher_multipv=3,
+        sparring_skill=2,
+        rng=rng,
+    )
+    assert len(new_sft) >= 2 and 0.0 <= h_stats["blunder_rate"] <= 1.0
+
+    # Ensure WeightedSFT + Preference loss compute finite gradients
+    ws_ds = WeightedSFTDataset(new_sft, tok, max_len=256)
+    item = ws_ds[0]
+    logits = model(item["input_ids"].unsqueeze(0), attention_mask=item["attention_mask"].unsqueeze(0))["logits"]
+    wl = weighted_sft_loss(logits, item["labels"].unsqueeze(0), item["weight"].unsqueeze(0))
+    assert torch.isfinite(wl) and wl > 0
+
+    pp_ds = PreferencePairDataset([pref_rec, pref_rec], tok, max_len=256)
+    p0 = pp_ds[0]
+    pl = preference_margin_loss(
+        model,
+        p0["win_ids"].unsqueeze(0),
+        p0["win_mask"].unsqueeze(0),
+        p0["win_labels"].unsqueeze(0),
+        p0["lose_ids"].unsqueeze(0),
+        p0["lose_mask"].unsqueeze(0),
+        p0["lose_labels"].unsqueeze(0),
+    )
+    assert torch.isfinite(pl) and pl > 0
+
+    t_stats, _ = train_rl_round(
+        model=model,
+        optimizer=opt,
+        scaler=scaler,
+        tok=tok,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        backend="cpu",
+        sft_samples=new_sft * 2,
+        pref_samples=[pref_rec] * 4,
+        pairs_loader=None,
+        pairs_iter=None,
+        max_len=256,
+        batch_size=2,
+        grad_accum=1,
+        pref_weight=0.3,
+        pref_every=1,
+        prh_every=0,
+        inv_weight=1.0,
+        sigreg_weight=0.05,
+    )
+    assert t_stats["steps"] >= 1 and t_stats["loss"] > 0

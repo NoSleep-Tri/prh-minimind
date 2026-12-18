@@ -52,9 +52,9 @@ def material_score(board: chess.Board, perspective: chess.Color) -> int:
 def rerank_with_1ply_lookahead(
     board: chess.Board,
     ranked: list[tuple[str, float]],
-    top_k: int = 5,
+    top_k: int | None = None,
 ) -> tuple[str, list[tuple[str, float]], str]:
-    """Filter obvious 1-ply material blunders among the top-K AI candidates.
+    """Filter obvious 1-ply material blunders among the top-K (or all) AI candidates.
 
     Returns (chosen_uci, scored_candidates, note).
     """
@@ -64,7 +64,7 @@ def rerank_with_1ply_lookahead(
 
     stm = board.turn
     base_mat = material_score(board, stm)
-    top_cands = ranked[: max(1, min(top_k, len(ranked)))]
+    top_cands = ranked if top_k is None else ranked[: max(1, min(top_k, len(ranked)))]
     evaluated: list[tuple[str, float, int, float]] = []
 
     for uci, logp in top_cands:
@@ -168,7 +168,7 @@ def handle_board_action(
         legal_set = {m.uci() for m in board.legal_moves}
         note = ""
         if anti_blunder and ranked:
-            chosen_uci, adj_ranked, note = rerank_with_1ply_lookahead(board, ranked, top_k=5)
+            chosen_uci, adj_ranked, note = rerank_with_1ply_lookahead(board, ranked, top_k=None)
             display_ranked = adj_ranked
         elif ranked:
             chosen_uci = ranked[0][0]
