@@ -80,22 +80,39 @@ def predict_chess_move(
         tok(f"{prefix}{uci}{eos}", add_special_tokens=False)["input_ids"]
         for uci in legal_moves
     ]
-    max_seq = max(len(s) for s in cand_seqs)
+    start_pos = max(p_len - 1, 0)
     pad_id = tok.pad_token_id or 0
-    batch_ids = torch.full((len(cand_seqs), max_seq), pad_id, dtype=torch.long, device=device)
-    batch_mask = torch.zeros((len(cand_seqs), max_seq), dtype=torch.long, device=device)
-    for i, seq in enumerate(cand_seqs):
-        batch_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
-        batch_mask[i, : len(seq)] = 1
-
-    logits = model(batch_ids, attention_mask=batch_mask)["logits"].float()
-    log_probs = F.log_softmax(logits[:, :-1, :], dim=-1)
-
+    chunk_size = 8
     scored: list[tuple[str, float]] = []
-    for i, (uci, seq) in enumerate(zip(legal_moves, cand_seqs)):
-        target_pos = range(max(p_len - 1, 0), len(seq) - 1)
-        score = sum(log_probs[i, pos, seq[pos + 1]].item() for pos in target_pos)
-        scored.append((uci, score))
+
+    use_cuda_amp = device.type == "cuda"
+    amp_dtype = torch.bfloat16 if (use_cuda_amp and torch.cuda.is_bf16_supported()) else torch.float16
+
+    for start in range(0, len(legal_moves), chunk_size):
+        chunk_ucis = legal_moves[start : start + chunk_size]
+        chunk_seqs = cand_seqs[start : start + chunk_size]
+        max_seq = max(len(s) for s in chunk_seqs)
+        batch_ids = torch.full((len(chunk_seqs), max_seq), pad_id, dtype=torch.long, device=device)
+        batch_mask = torch.zeros((len(chunk_seqs), max_seq), dtype=torch.long, device=device)
+        for i, seq in enumerate(chunk_seqs):
+            batch_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+            batch_mask[i, : len(seq)] = 1
+
+        if use_cuda_amp:
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                logits = model(batch_ids, attention_mask=batch_mask)["logits"]
+        else:
+            logits = model(batch_ids, attention_mask=batch_mask)["logits"]
+
+        # Only materialize log_softmax for the move + EOS positions (saves >95% VRAM)
+        tail_logits = logits[:, start_pos:-1, :].float()
+        tail_log_probs = F.log_softmax(tail_logits, dim=-1)
+
+        for i, (uci, seq) in enumerate(zip(chunk_ucis, chunk_seqs)):
+            score = 0.0
+            for pos in range(start_pos, len(seq) - 1):
+                score += tail_log_probs[i, pos - start_pos, seq[pos + 1]].item()
+            scored.append((uci, score))
 
     scored.sort(key=lambda x: x[1], reverse=True)
     return think_text, gen_move, scored
