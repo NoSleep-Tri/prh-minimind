@@ -142,32 +142,24 @@ def _score_candidates_prefix_kv(
 
 
 @torch.no_grad()
-def predict_chess_move(
+def score_legal_moves(
     model: MiniMindPRH,
     tok,
     board: chess.Board,
     device: torch.device,
+    think_text: str = "",
     eco: str = "",
     include_legal: bool = True,
-    max_new_tokens: int = 128,
-) -> tuple[str, str, list[tuple[str, float]]]:
-    """Generate `<think>...</think>\\n<uci>` greedily and rank legal moves conditioned on think trace."""
-    prompt_body = format_chess_prompt(board, eco=eco, include_legal=include_legal)
-    full_prompt = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{prompt_body}<|assistant|>"
-    prompt_ids = tok(full_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
-
-    out_ids = model.generate(
-        prompt_ids,
-        max_new_tokens=max_new_tokens,
-        temperature=0.0,
-        repetition_penalty=1.05,
-    )
-    raw_gen = tok.decode(out_ids[0, prompt_ids.shape[1] :], skip_special_tokens=True).strip()
-    think_text, gen_move = extract_think_and_move(raw_gen)
-
+    full_prompt: str | None = None,
+) -> list[tuple[str, float]]:
+    """Rank all legal moves conditioned on `think_text` using prefix-KV (CPU/CUDA) or static batches (TPU)."""
     legal_moves = sorted(m.uci() for m in board.legal_moves)
     if not legal_moves:
-        return think_text, gen_move, []
+        return []
+
+    if full_prompt is None:
+        prompt_body = format_chess_prompt(board, eco=eco, include_legal=include_legal)
+        full_prompt = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{prompt_body}<|assistant|>"
 
     prefix = f"{full_prompt}<think>{think_text}</think>\n" if think_text else full_prompt
     prefix_ids = tok(prefix, add_special_tokens=False)["input_ids"]
@@ -198,10 +190,10 @@ def predict_chess_move(
         )
         if scored:
             scored.sort(key=lambda x: x[1], reverse=True)
-            return think_text, gen_move, scored
+            return scored
 
-    # Static-shape chunked scoring path (TPU/XLA-friendly: fixed batch + bucketed seq_len)
-    chunk_size = 16 if (is_tpu or use_cuda_amp) else 8
+    # Static-shape batched scoring path (TPU/XLA-friendly: chunk_size=32 halves TPU calls)
+    chunk_size = 32 if (is_tpu or use_cuda_amp) else 8
     bucket_len = (
         _pick_static_bucket(max_cand_len, model.config.max_position_embeddings)
         if is_tpu
@@ -244,7 +236,44 @@ def predict_chess_move(
             scored.append((uci, score))
 
     scored.sort(key=lambda x: x[1], reverse=True)
-    return think_text, gen_move, scored
+    return scored
+
+
+@torch.no_grad()
+def predict_chess_move(
+    model: MiniMindPRH,
+    tok,
+    board: chess.Board,
+    device: torch.device,
+    eco: str = "",
+    include_legal: bool = True,
+    max_new_tokens: int = 128,
+) -> tuple[str, str, list[tuple[str, float]]]:
+    """Generate `<think>...</think>\\n<uci>` greedily and rank legal moves conditioned on think trace."""
+    prompt_body = format_chess_prompt(board, eco=eco, include_legal=include_legal)
+    full_prompt = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{prompt_body}<|assistant|>"
+    prompt_ids = tok(full_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
+
+    out_ids = model.generate(
+        prompt_ids,
+        max_new_tokens=max_new_tokens,
+        temperature=0.0,
+        repetition_penalty=1.05,
+    )
+    raw_gen = tok.decode(out_ids[0, prompt_ids.shape[1] :], skip_special_tokens=True).strip()
+    think_text, gen_move = extract_think_and_move(raw_gen)
+
+    ranked = score_legal_moves(
+        model,
+        tok,
+        board,
+        device,
+        think_text=think_text,
+        eco=eco,
+        include_legal=include_legal,
+        full_prompt=full_prompt,
+    )
+    return think_text, gen_move, ranked
 
 
 def evaluate_chess_split(

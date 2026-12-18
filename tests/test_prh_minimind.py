@@ -385,9 +385,12 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
         PreferencePairDataset,
         WeightedSFTDataset,
         build_teacher_rl_sample,
+        evaluate_fixed_val,
         harvest_and_grade_round,
         preference_margin_loss,
+        sample_prioritized_replay,
         train_rl_round,
+        trim_replay_by_rounds,
         weighted_sft_loss,
     )
 
@@ -410,7 +413,7 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
 
     board = chess.Board("r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 8")
     rng = random.Random(7)
-    sft_rec, pref_rec = build_teacher_rl_sample(
+    sft_rec, prefs = build_teacher_rl_sample(
         board,
         "C50",
         chess.Move.from_uci("c4e6"),
@@ -423,11 +426,42 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
             "refutation_san": "fxe6",
         },
         rng,
+        round_id=8,
+        raw_illegal="z9z9",
     )
     assert "fxe6" in sft_rec["response"] and sft_rec["response"].endswith("f1e1")
-    assert pref_rec is not None and pref_rec["lose_response"].endswith("c4e6")
+    assert sft_rec["is_illegal"] is True and sft_rec["round"] == 8
+    assert len(prefs) == 2
+    pref_rec, illegal_rec = prefs[0], prefs[1]
+    assert pref_rec["lose_response"].endswith("c4e6") and pref_rec["pref_weight"] == 2.0
     assert pref_rec["win_response"].endswith("f1e1")
     assert "f1e1" not in pref_rec["win_response"].split("</think>")[0]
+    assert illegal_rec["is_illegal"] is True and illegal_rec["lose_response"].endswith("z9z9")
+
+    # Verify inaccuracy (40-150 cp) creates a hard-negative pair with clipped weight
+    _, inacc_prefs = build_teacher_rl_sample(
+        board,
+        "C50",
+        chess.Move.from_uci("c4b3"),
+        {
+            "best_move": chess.Move.from_uci("f1e1"),
+            "best_cp": 40,
+            "student_cp": -35,
+            "cp_loss": 75,
+            "multipv": [(chess.Move.from_uci("f1e1"), 40)],
+            "refutation_san": "",
+        },
+        rng,
+        round_id=8,
+    )
+    assert len(inacc_prefs) == 1 and inacc_prefs[0]["pref_weight"] == 0.5
+
+    # Verify 5-round replay window and blunder prioritization
+    fake_replay = [{"round": r, "cp_loss": 250 if r % 2 == 0 else 10, "is_illegal": False} for r in range(1, 10)]
+    trimmed = trim_replay_by_rounds(fake_replay, cur_round=9, keep_rounds=5)
+    assert all(r["round"] >= 5 for r in trimmed)
+    picked = sample_prioritized_replay(fake_replay, quota=6, rng=rng, priority_ratio=0.70)
+    assert sum(1 for r in picked if r["cp_loss"] >= 80) >= 4
 
     corpus = [sft_rec["prompt"] + " " + sft_rec["response"], pref_rec["lose_response"]] * 10
     tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)
@@ -450,17 +484,22 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
         teacher_multipv=3,
         sparring_skill=2,
         rng=rng,
+        round_id=9,
     )
     assert len(new_sft) >= 2 and 0.0 <= h_stats["blunder_rate"] <= 1.0
+    assert all(r["round"] == 9 for r in new_sft)
 
-    # Ensure WeightedSFT + Preference loss compute finite gradients
+    val_res = evaluate_fixed_val(model, tok, torch.device("cpu"), [(board, "C50")], _DummyTeacher(), depth=6)
+    assert val_res["val_positions"] == 1.0 and 0.0 <= val_res["val_acpl"] <= 1000.0
+
+    # Ensure WeightedSFT + weighted Preference loss compute finite gradients
     ws_ds = WeightedSFTDataset(new_sft, tok, max_len=256)
     item = ws_ds[0]
     logits = model(item["input_ids"].unsqueeze(0), attention_mask=item["attention_mask"].unsqueeze(0))["logits"]
     wl = weighted_sft_loss(logits, item["labels"].unsqueeze(0), item["weight"].unsqueeze(0))
     assert torch.isfinite(wl) and wl > 0
 
-    pp_ds = PreferencePairDataset([pref_rec, pref_rec], tok, max_len=256)
+    pp_ds = PreferencePairDataset([pref_rec, inacc_prefs[0]], tok, max_len=256)
     p0 = pp_ds[0]
     pl = preference_margin_loss(
         model,
@@ -470,6 +509,7 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
         p0["lose_ids"].unsqueeze(0),
         p0["lose_mask"].unsqueeze(0),
         p0["lose_labels"].unsqueeze(0),
+        pair_weights=p0["pref_weight"].unsqueeze(0),
     )
     assert torch.isfinite(pl) and pl > 0
 
@@ -482,7 +522,7 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
         dtype=torch.float32,
         backend="cpu",
         sft_samples=new_sft * 2,
-        pref_samples=[pref_rec] * 4,
+        pref_samples=[pref_rec, inacc_prefs[0]] * 2,
         pairs_loader=None,
         pairs_iter=None,
         max_len=256,

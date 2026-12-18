@@ -10,10 +10,12 @@ Combines:
 import argparse
 import json
 import os
+import queue
 import random
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,7 +31,7 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 
 from data.good_views import GoodViewPairDataset
-from eval.eval_chess import _extract_fen_from_prompt, extract_think_and_move, predict_chess_move
+from eval.eval_chess import _extract_fen_from_prompt, extract_think_and_move, score_legal_moves
 from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
 from scripts.prepare_chess_data import (
@@ -187,6 +189,62 @@ class StockfishTeacher:
         return next(iter(board.legal_moves))
 
 
+class StockfishTeacherPool:
+    """Thread-safe pool of StockfishTeacher workers for parallel grading."""
+
+    def __init__(self, binary_path: str, workers: int = 2, threads_per_worker: int = 1, hash_mb: int = 48):
+        self.workers = max(1, int(workers))
+        self._pool: queue.Queue[StockfishTeacher] = queue.Queue()
+        self._all: list[StockfishTeacher] = []
+        for _ in range(self.workers):
+            eng = StockfishTeacher(binary_path, threads=threads_per_worker, hash_mb=hash_mb)
+            self._all.append(eng)
+            self._pool.put(eng)
+
+    def evaluate_move(
+        self,
+        board: chess.Board,
+        student_move: chess.Move,
+        depth: int = 10,
+        multipv: int = 3,
+    ) -> dict[str, Any]:
+        eng = self._pool.get()
+        try:
+            return eng.evaluate_move(board, student_move, depth=depth, multipv=multipv)
+        finally:
+            self._pool.put(eng)
+
+    def evaluate_batch(
+        self,
+        items: list[tuple[chess.Board, chess.Move]],
+        depth: int = 10,
+        multipv: int = 3,
+    ) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        if self.workers == 1:
+            return [self.evaluate_move(b, m, depth=depth, multipv=multipv) for b, m in items]
+        with ThreadPoolExecutor(max_workers=self.workers) as ex:
+            futs = [ex.submit(self.evaluate_move, b, m, depth, multipv) for b, m in items]
+            return [f.result() for f in futs]
+
+    def choose_sparring_move(
+        self,
+        board: chess.Board,
+        depth: int = 4,
+        skill_level: int = 4,
+    ) -> chess.Move:
+        eng = self._pool.get()
+        try:
+            return eng.choose_sparring_move(board, depth=depth, skill_level=skill_level)
+        finally:
+            self._pool.put(eng)
+
+    def close(self) -> None:
+        for eng in self._all:
+            eng.close()
+
+
 def _fmt_cand(board: chess.Board, move: chess.Move) -> str:
     return f"{board.san(move)} ({move.uci()})"
 
@@ -197,8 +255,16 @@ def build_teacher_rl_sample(
     student_move: chess.Move,
     eval_info: dict[str, Any],
     rng: random.Random,
-) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
-    """Synthesize (sft_record, optional_preference_pair) from Stockfish grading."""
+    round_id: int = 0,
+    raw_illegal: str = "",
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Synthesize (sft_record, list_of_preference_pairs) from Stockfish grading.
+
+    Generates:
+    - Hard-negative preference pairs for inaccuracies (40-150 cp) and mistakes/blunders (>150 cp)
+      with continuous delta_cp weighting clipped to [0.2, 2.0].
+    - Direct illegal-move penalty preference pairs (weight 2.0) when student generated illegal output.
+    """
     prompt = format_chess_prompt(board, eco=eco, include_legal=True, include_pieces=True)
     cp_loss = int(eval_info["cp_loss"])
     best_move: chess.Move = eval_info["best_move"]
@@ -212,10 +278,12 @@ def build_teacher_rl_sample(
     # Neutral <think> prefix for contrastive pairs so neither candidate move is spoiled before the move token
     neutral_think = f"Thế cờ cần chính xác ({n_legal} nước, {n_caps} đòn ăn). Đánh giá các nước hợp lệ."
 
+    pref_pairs: list[dict[str, Any]] = []
+    pref_w = round(min(2.0, max(0.2, cp_loss / 150.0)), 3)
+
     if cp_loss <= 25:
         response = build_adaptive_think_response(board, student_move, use_think=True)
         weight = 1.15
-        pref_pair = None
     elif cp_loss < 120:
         # Soft multi-PV sampling among near-optimal teacher candidates
         chosen_move = best_move
@@ -228,17 +296,19 @@ def build_teacher_rl_sample(
         )
         response = f"<think>{think_body}</think>\n{chosen_move.uci()}"
         weight = 1.35
-        pref_pair = (
-            {
-                "prompt": prompt,
-                "system": CHESS_SYSTEM_PROMPT,
-                "win_response": f"<think>{neutral_think}</think>\n{chosen_move.uci()}",
-                "lose_response": f"<think>{neutral_think}</think>\n{student_move.uci()}",
-                "cp_loss": cp_loss,
-            }
-            if cp_loss >= 60 and chosen_move != student_move
-            else None
-        )
+        if cp_loss >= 40 and chosen_move != student_move:
+            pref_pairs.append(
+                {
+                    "prompt": prompt,
+                    "system": CHESS_SYSTEM_PROMPT,
+                    "win_response": f"<think>{neutral_think}</think>\n{chosen_move.uci()}",
+                    "lose_response": f"<think>{neutral_think}</think>\n{student_move.uci()}",
+                    "cp_loss": cp_loss,
+                    "pref_weight": pref_w,
+                    "is_illegal": False,
+                    "round": round_id,
+                }
+            )
     else:
         ref_txt = f" vì đối phương phản {refutation_san}" if refutation_san else ""
         think_body = (
@@ -248,17 +318,34 @@ def build_teacher_rl_sample(
         )
         response = f"<think>{think_body}</think>\n{best_move.uci()}"
         weight = min(2.2, 1.45 + cp_loss / 400.0)
-        pref_pair = (
+        if best_move != student_move:
+            pref_pairs.append(
+                {
+                    "prompt": prompt,
+                    "system": CHESS_SYSTEM_PROMPT,
+                    "win_response": f"<think>{neutral_think}</think>\n{best_move.uci()}",
+                    "lose_response": f"<think>{neutral_think}</think>\n{student_move.uci()}",
+                    "cp_loss": cp_loss,
+                    "pref_weight": pref_w,
+                    "is_illegal": False,
+                    "round": round_id,
+                }
+            )
+
+    if raw_illegal and raw_illegal != best_move.uci():
+        pref_pairs.append(
             {
                 "prompt": prompt,
                 "system": CHESS_SYSTEM_PROMPT,
                 "win_response": f"<think>{neutral_think}</think>\n{best_move.uci()}",
-                "lose_response": f"<think>{neutral_think}</think>\n{student_move.uci()}",
-                "cp_loss": cp_loss,
+                "lose_response": f"<think>{neutral_think}</think>\n{raw_illegal}",
+                "cp_loss": max(cp_loss, 300),
+                "pref_weight": 2.0,
+                "is_illegal": True,
+                "round": round_id,
             }
-            if best_move != student_move
-            else None
         )
+        weight = max(weight, 1.75)
 
     sft_rec = {
         "prompt": prompt,
@@ -266,8 +353,10 @@ def build_teacher_rl_sample(
         "system": CHESS_SYSTEM_PROMPT,
         "weight": round(float(weight), 3),
         "cp_loss": cp_loss,
+        "is_illegal": bool(raw_illegal),
+        "round": round_id,
     }
-    return sft_rec, pref_pair
+    return sft_rec, pref_pairs
 
 
 def _pack_prompt_and_response(
@@ -351,6 +440,7 @@ class PreferencePairDataset(Dataset):
             "lose_ids": l_ids,
             "lose_mask": l_mask,
             "lose_labels": l_lbl,
+            "pref_weight": torch.tensor(float(row.get("pref_weight", 1.0)), dtype=torch.float32),
         }
 
 
@@ -385,8 +475,9 @@ def preference_margin_loss(
     lose_mask: torch.Tensor,
     lose_labels: torch.Tensor,
     beta: float = 1.5,
+    pair_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Reference-free contrastive SimPO margin pushing teacher move above blunder move."""
+    """Length-normalized contrastive SimPO margin weighted by delta_cp / illegal penalty."""
 
     def _avg_suffix_logp(ids: torch.Tensor, mask: torch.Tensor, lbl: torch.Tensor, suffix_mask: torch.Tensor) -> torch.Tensor:
         out = model(ids, attention_mask=mask)
@@ -405,7 +496,11 @@ def preference_margin_loss(
     suffix_mask = torch.cumsum(diff.long(), dim=1) > 0
     win_lp = _avg_suffix_logp(win_ids, win_mask, win_labels, suffix_mask)
     lose_lp = _avg_suffix_logp(lose_ids, lose_mask, lose_labels, suffix_mask)
-    return F.softplus(-beta * (win_lp - lose_lp)).mean()
+    per_pair = F.softplus(-beta * (win_lp - lose_lp))
+    if pair_weights is not None:
+        w = pair_weights.float().to(per_pair.device).clamp(min=0.2, max=2.0)
+        return (per_pair * w).sum() / w.sum().clamp_min(1.0)
+    return per_pair.mean()
 
 
 def load_jsonl(path: Path, limit: Optional[int] = None) -> list[dict[str, Any]]:
@@ -446,6 +541,67 @@ def load_seed_fens(anchor_rows: list[dict[str, Any]], max_fens: int = 3000) -> l
     return seeds
 
 
+def load_val_boards(val_jsonl: Optional[str | Path], max_samples: int = 100) -> list[tuple[chess.Board, str]]:
+    if not val_jsonl or not Path(val_jsonl).exists():
+        return []
+    rows = load_jsonl(Path(val_jsonl), limit=max_samples)
+    boards: list[tuple[chess.Board, str]] = []
+    for row in rows:
+        fen = _extract_fen_from_prompt(row.get("prompt", ""))
+        if not fen:
+            continue
+        eco = ""
+        for line in row.get("prompt", "").splitlines():
+            if line.startswith("ECO: "):
+                eco = line[5:].strip()
+                break
+        try:
+            boards.append((chess.Board(fen), eco))
+        except ValueError:
+            continue
+    return boards
+
+
+def trim_replay_by_rounds(
+    rows: list[dict[str, Any]],
+    cur_round: int,
+    keep_rounds: int = 5,
+    max_items: int = 2000,
+) -> list[dict[str, Any]]:
+    """Keep only items from the most recent `keep_rounds` rounds (bounded by max_items)."""
+    min_round = max(1, cur_round - max(1, keep_rounds) + 1)
+    kept = [r for r in rows if int(r.get("round", cur_round)) >= min_round]
+    return kept[-max_items:]
+
+
+def sample_prioritized_replay(
+    replay_rows: list[dict[str, Any]],
+    quota: int,
+    rng: random.Random,
+    priority_ratio: float = 0.70,
+) -> list[dict[str, Any]]:
+    """Sample replay items prioritizing blunders/mistakes/illegal moves (70% by default)."""
+    if quota <= 0 or not replay_rows:
+        return []
+    if len(replay_rows) <= quota:
+        return list(replay_rows)
+
+    prio = [r for r in replay_rows if int(r.get("cp_loss", 0)) >= 80 or bool(r.get("is_illegal", False))]
+    norm = [r for r in replay_rows if not (int(r.get("cp_loss", 0)) >= 80 or bool(r.get("is_illegal", False)))]
+
+    n_prio = min(len(prio), int(round(quota * priority_ratio)))
+    n_norm = min(len(norm), quota - n_prio)
+    picked = (rng.sample(prio, n_prio) if n_prio > 0 else []) + (rng.sample(norm, n_norm) if n_norm > 0 else [])
+
+    if len(picked) < quota:
+        rem = quota - len(picked)
+        used = {id(x) for x in picked}
+        leftover = [r for r in replay_rows if id(r) not in used]
+        if leftover:
+            picked.extend(rng.sample(leftover, min(rem, len(leftover))))
+    return picked
+
+
 @torch.no_grad()
 def _student_pick_move(
     model: MiniMindPRH,
@@ -453,10 +609,10 @@ def _student_pick_move(
     board: chess.Board,
     device: torch.device,
     eco: str = "",
-    temperature: float = 0.35,
-    max_new_tokens: int = 96,
-) -> tuple[chess.Move, bool]:
-    """Sample/generate a move from the student; only falls back to legal scoring if illegal."""
+    temperature: float = 0.32,
+    max_new_tokens: int = 80,
+) -> tuple[chess.Move, bool, str, str]:
+    """Generate a move; if illegal, rank legal moves reusing think_text and return raw illegal text."""
     prompt_body = format_chess_prompt(board, eco=eco, include_legal=True, include_pieces=True)
     full_prompt = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{prompt_body}<|assistant|>"
     prompt_ids = tok(full_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
@@ -468,16 +624,37 @@ def _student_pick_move(
         repetition_penalty=1.05,
     )
     raw = tok.decode(out_ids[0, prompt_ids.shape[1] :], skip_special_tokens=True).strip()
-    _, gen_uci = extract_think_and_move(raw)
+    think_text, gen_uci = extract_think_and_move(raw)
     legal_set = {m.uci() for m in board.legal_moves}
     if gen_uci in legal_set:
-        return chess.Move.from_uci(gen_uci), True
+        return chess.Move.from_uci(gen_uci), True, think_text, ""
 
-    _, _, ranked = predict_chess_move(
-        model, tok, board, device, eco=eco, include_legal=True, max_new_tokens=max_new_tokens
+    after = raw.split("</think>")[-1].strip() if "</think>" in raw else raw
+    raw_illegal = (gen_uci or (after.split()[0] if after.split() else "invalid"))[:24]
+
+    ranked = score_legal_moves(
+        model,
+        tok,
+        board,
+        device,
+        think_text=think_text,
+        eco=eco,
+        include_legal=True,
+        full_prompt=full_prompt,
     )
     chosen_uci = ranked[0][0] if ranked else next(iter(legal_set))
-    return chess.Move.from_uci(chosen_uci), False
+    return chess.Move.from_uci(chosen_uci), False, think_text, raw_illegal
+
+
+def _grade_collected(
+    teacher: Any,
+    items: list[tuple[chess.Board, chess.Move]],
+    depth: int,
+    multipv: int,
+) -> list[dict[str, Any]]:
+    if hasattr(teacher, "evaluate_batch"):
+        return teacher.evaluate_batch(items, depth=depth, multipv=multipv)
+    return [teacher.evaluate_move(b, m, depth=depth, multipv=multipv) for b, m in items]
 
 
 def harvest_and_grade_round(
@@ -493,22 +670,33 @@ def harvest_and_grade_round(
     teacher_multipv: int,
     sparring_skill: int,
     rng: random.Random,
+    round_id: int = 1,
+    harvest_temp: float = 0.32,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float]]:
     model.eval()
-    collected: list[tuple[chess.Board, str, chess.Move]] = []
+    collected: list[tuple[chess.Board, str, chess.Move, str]] = []
     gen_legal_ok = 0
     gen_total = 0
+
+    # Diverse non-repeating seed selection per round
+    seed_pool = list(seed_fens)
+    rng.shuffle(seed_pool)
 
     for g_idx in range(games_per_round):
         if len(collected) >= positions_cap:
             break
-        use_seed = bool(seed_fens) and (g_idx % 2 == 1)
+        use_seed = bool(seed_pool) and (g_idx % 5 != 0)
         if use_seed:
-            fen, eco = rng.choice(seed_fens)
+            fen, eco = seed_pool[g_idx % len(seed_pool)]
             board = chess.Board(fen)
         else:
             board = chess.Board()
             eco = ""
+            # Vary starting openings by 2-4 random legal plies
+            for _ in range(rng.choice((2, 4))):
+                if board.is_game_over():
+                    break
+                board.push(rng.choice(list(board.legal_moves)))
 
         # Alternate pure self-play vs sparring against Stockfish (white or black)
         sparring_side: Optional[chess.Color] = None
@@ -523,12 +711,21 @@ def harvest_and_grade_round(
                 board.push(mv)
                 continue
 
-            mv, was_legal = _student_pick_move(model, tok, board, device, eco=eco)
+            mv, was_legal, _, raw_illegal = _student_pick_move(
+                model, tok, board, device, eco=eco, temperature=harvest_temp
+            )
             gen_total += 1
             if was_legal:
                 gen_legal_ok += 1
-            collected.append((board.copy(stack=False), eco, mv))
+            collected.append((board.copy(stack=False), eco, mv, raw_illegal))
             board.push(mv)
+
+    evals = _grade_collected(
+        teacher,
+        [(b, m) for b, _, m, _ in collected],
+        depth=teacher_depth,
+        multipv=teacher_multipv,
+    )
 
     sft_records: list[dict[str, Any]] = []
     pref_records: list[dict[str, Any]] = []
@@ -537,23 +734,21 @@ def harvest_and_grade_round(
     blunders = 0
     mistakes = 0
 
-    for board, eco, stu_move in collected:
-        eval_info = teacher.evaluate_move(
-            board, stu_move, depth=teacher_depth, multipv=teacher_multipv
-        )
+    for (board, eco, stu_move, raw_illegal), eval_info in zip(collected, evals):
         cp_loss = int(eval_info["cp_loss"])
         cp_losses.append(cp_loss)
-        if stu_move == eval_info["best_move"] or cp_loss <= 10:
+        if not raw_illegal and (stu_move == eval_info["best_move"] or cp_loss <= 10):
             best_matches += 1
         if cp_loss >= 80:
             mistakes += 1
-        if cp_loss >= 200:
+        if cp_loss >= 200 or raw_illegal:
             blunders += 1
 
-        sft_rec, pref_rec = build_teacher_rl_sample(board, eco, stu_move, eval_info, rng)
+        sft_rec, new_prefs = build_teacher_rl_sample(
+            board, eco, stu_move, eval_info, rng, round_id=round_id, raw_illegal=raw_illegal
+        )
         sft_records.append(sft_rec)
-        if pref_rec is not None:
-            pref_records.append(pref_rec)
+        pref_records.extend(new_prefs)
 
     n_pos = max(len(cp_losses), 1)
     stats = {
@@ -565,6 +760,51 @@ def harvest_and_grade_round(
         "gen_legal_rate": gen_legal_ok / max(gen_total, 1),
     }
     return sft_records, pref_records, stats
+
+
+@torch.no_grad()
+def evaluate_fixed_val(
+    model: MiniMindPRH,
+    tok,
+    device: torch.device,
+    val_boards: list[tuple[chess.Board, str]],
+    teacher: Any,
+    depth: int = 10,
+) -> dict[str, float]:
+    """Evaluate greedy policy on a fixed set of validation positions."""
+    if not val_boards:
+        return {}
+    model.eval()
+    chosen: list[tuple[chess.Board, chess.Move]] = []
+    legal_ok = 0
+    for board, eco in val_boards:
+        mv, was_legal, _, _ = _student_pick_move(
+            model, tok, board, device, eco=eco, temperature=0.0, max_new_tokens=80
+        )
+        if was_legal:
+            legal_ok += 1
+        chosen.append((board, mv))
+
+    evals = _grade_collected(teacher, chosen, depth=depth, multipv=1)
+    cp_losses: list[int] = []
+    best_cnt = 0
+    blunder_cnt = 0
+    for (_, stu_mv), ev in zip(chosen, evals):
+        cp_loss = int(ev["cp_loss"])
+        cp_losses.append(cp_loss)
+        if stu_mv == ev["best_move"] or cp_loss <= 10:
+            best_cnt += 1
+        if cp_loss >= 200:
+            blunder_cnt += 1
+
+    n = max(len(cp_losses), 1)
+    return {
+        "val_positions": float(len(cp_losses)),
+        "val_acpl": sum(cp_losses) / n,
+        "val_best_rate": best_cnt / n,
+        "val_blunder_rate": blunder_cnt / n,
+        "val_legal_rate": legal_ok / n,
+    }
 
 
 def train_rl_round(
@@ -635,13 +875,14 @@ def train_rl_round(
         if accum < grad_accum:
             continue
 
-        # Contrastive blunder-avoidance step
+        # Contrastive blunder/inaccuracy/illegal-avoidance step
         if pref_iter is not None and pref_every > 0 and (opt_steps + 1) % pref_every == 0:
             try:
                 pb = next(pref_iter)
             except StopIteration:
                 pref_iter = iter(pref_loader)
                 pb = next(pref_iter)
+            p_w = pb["pref_weight"].to(device)
             if backend == "cuda":
                 with torch.amp.autocast("cuda", dtype=dtype):
                     p_loss = pref_weight * preference_margin_loss(
@@ -652,6 +893,7 @@ def train_rl_round(
                         pb["lose_ids"].to(device),
                         pb["lose_mask"].to(device),
                         pb["lose_labels"].to(device),
+                        pair_weights=p_w,
                     )
                 scaler.scale(p_loss).backward()
             else:
@@ -663,6 +905,7 @@ def train_rl_round(
                     pb["lose_ids"].to(device),
                     pb["lose_mask"].to(device),
                     pb["lose_labels"].to(device),
+                    pair_weights=p_w,
                 )
                 p_loss.backward()
                 if backend == "tpu":
@@ -729,17 +972,25 @@ def main() -> None:
     parser.add_argument("--init_from", type=str, required=True, help="Starting checkpoint (e.g. chess_tribui27_64m_v2/latest.pt)")
     parser.add_argument("--out_dir", type=str, required=True)
     parser.add_argument("--anchor_jsonl", type=str, default=None, help="Original Tribui27 chess_train.jsonl to preserve human style")
+    parser.add_argument("--val_jsonl", type=str, default=None, help="Fixed chess_val.jsonl for clean validation every N rounds")
     parser.add_argument("--pairs_jsonl", type=str, default=None, help="chess_good_views.jsonl for PRH alignment retention")
     parser.add_argument("--stockfish", type=str, default=None, help="Path to Stockfish executable")
     parser.add_argument("--rounds", type=int, default=0, help="0 = run continuously until stopped or compute runs out")
-    parser.add_argument("--games_per_round", type=int, default=4)
+    parser.add_argument("--games_per_round", type=int, default=10)
     parser.add_argument("--max_plies", type=int, default=40)
-    parser.add_argument("--positions_per_round", type=int, default=72)
+    parser.add_argument("--positions_per_round", type=int, default=160)
+    parser.add_argument("--harvest_temp", type=float, default=0.32, help="Sampling temperature during RL harvest (0.28-0.35)")
     parser.add_argument("--teacher_depth", type=int, default=10)
     parser.add_argument("--teacher_multipv", type=int, default=3)
+    parser.add_argument("--teacher_workers", type=int, default=2, help="Parallel Stockfish worker processes")
     parser.add_argument("--sparring_skill", type=int, default=4)
-    parser.add_argument("--replay_size", type=int, default=6000)
-    parser.add_argument("--train_samples_per_round", type=int, default=256)
+    parser.add_argument("--replay_rounds", type=int, default=5, help="Keep replay samples from last K rounds")
+    parser.add_argument("--replay_size", type=int, default=2000)
+    parser.add_argument("--train_samples_per_round", type=int, default=320)
+    parser.add_argument("--anchor_ratio", type=float, default=0.20, help="Fraction of SFT anchor data per round")
+    parser.add_argument("--val_samples", type=int, default=100)
+    parser.add_argument("--val_every", type=int, default=5)
+    parser.add_argument("--val_depth", type=int, default=10)
     parser.add_argument("--max_len", type=int, default=512)
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--grad_accum", type=int, default=2)
@@ -762,7 +1013,10 @@ def main() -> None:
         import torch_xla.core.xla_model as xm  # type: ignore
 
     sf_path = find_stockfish(args.stockfish)
-    print(f"[chess-rl] Stockfish Teacher: {sf_path} (depth={args.teacher_depth}, multipv={args.teacher_multipv})")
+    print(
+        f"[chess-rl] Stockfish Teacher: {sf_path} "
+        f"(workers={args.teacher_workers}, base_depth={args.teacher_depth}, multipv={args.teacher_multipv})"
+    )
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
     out_dir = Path(args.out_dir)
@@ -796,24 +1050,51 @@ def main() -> None:
     use_cuda_scaler = backend == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda_scaler)
 
-    rl_state = {"round": 0, "global_step": int(ckpt.get("step", 0)), "best_acpl": 1e9}
+    rl_state: dict[str, Any] = {
+        "round": 0,
+        "global_step": int(ckpt.get("step", 0)),
+        "best_acpl": 1e9,
+        "best_acpl_ma5": 1e9,
+        "best_val_acpl": 1e9,
+        "active_teacher_depth": int(args.teacher_depth),
+        "acpl_history": [],
+    }
     if args.resume and rl_state_path.exists():
         try:
             rl_state.update(json.loads(rl_state_path.read_text(encoding="utf-8")))
         except Exception:
             pass
+    if not rl_state.get("acpl_history") and metrics_path.exists():
+        past_metrics = load_jsonl(metrics_path)
+        rl_state["acpl_history"] = [float(m["acpl"]) for m in past_metrics[-5:] if "acpl" in m]
 
+    start_round = int(rl_state["round"])
     anchor_rows = load_jsonl(Path(args.anchor_jsonl), limit=8000) if args.anchor_jsonl else []
     seed_fens = load_seed_fens(anchor_rows)
+    val_boards = load_val_boards(args.val_jsonl, max_samples=args.val_samples)
+
     replay_sft = load_jsonl(replay_path) if args.resume else []
+    for r in replay_sft:
+        r.setdefault("round", max(1, start_round))
+    replay_sft = trim_replay_by_rounds(
+        replay_sft, max(1, start_round), keep_rounds=args.replay_rounds, max_items=args.replay_size
+    )
+
     replay_pref = (
         [r for r in load_jsonl(pref_replay_path) if "Đánh giá các nước hợp lệ." in r.get("win_response", "")]
         if args.resume
         else []
     )
+    for r in replay_pref:
+        r.setdefault("round", max(1, start_round))
+    replay_pref = trim_replay_by_rounds(
+        replay_pref, max(1, start_round), keep_rounds=args.replay_rounds, max_items=args.replay_size
+    )
+
     print(
-        f"[chess-rl] Loaded ckpt={load_path} | start_round={rl_state['round']} | "
-        f"replay={len(replay_sft)} | pref_replay={len(replay_pref)} | anchor={len(anchor_rows)}"
+        f"[chess-rl] Loaded ckpt={load_path} | start_round={start_round} | "
+        f"replay={len(replay_sft)} | pref_replay={len(replay_pref)} | "
+        f"anchor={len(anchor_rows)} | val_fixed={len(val_boards)}"
     )
 
     num_workers = 0 if backend in ("tpu", "xla") else 2
@@ -827,15 +1108,20 @@ def main() -> None:
             )
             pairs_iter = iter(pairs_loader)
 
-    teacher = StockfishTeacher(sf_path, threads=2, hash_mb=64)
+    teacher = StockfishTeacherPool(
+        sf_path,
+        workers=args.teacher_workers,
+        threads_per_worker=1 if args.teacher_workers > 1 else 2,
+        hash_mb=48,
+    )
     start_time = time.time()
-    start_round = int(rl_state["round"])
     target_round = (start_round + args.rounds) if args.rounds > 0 else None
 
     try:
         while target_round is None or int(rl_state["round"]) < target_round:
             r_t0 = time.time()
             cur_round = int(rl_state["round"]) + 1
+            cur_depth = int(rl_state.get("active_teacher_depth", args.teacher_depth))
 
             new_sft, new_pref, h_stats = harvest_and_grade_round(
                 model=model,
@@ -846,22 +1132,27 @@ def main() -> None:
                 games_per_round=args.games_per_round,
                 max_plies=args.max_plies,
                 positions_cap=args.positions_per_round,
-                teacher_depth=args.teacher_depth,
+                teacher_depth=cur_depth,
                 teacher_multipv=args.teacher_multipv,
                 sparring_skill=args.sparring_skill,
                 rng=rng,
+                round_id=cur_round,
+                harvest_temp=args.harvest_temp,
             )
 
-            # Build mixed round training batch: new RL + old replay + human Tribui27 anchor
-            hist_quota = min(len(replay_sft), max(args.train_samples_per_round // 3, 32))
-            anchor_quota = min(len(anchor_rows), max(args.train_samples_per_round // 4, 24))
-            hist_pick = rng.sample(replay_sft, hist_quota) if hist_quota > 0 else []
+            # 5-round prioritized replay (70% blunder/mistake/illegal) + ~20% Tribui27 SFT anchor
+            hist_quota = min(len(replay_sft), max(args.train_samples_per_round // 2, 48))
+            hist_pick = sample_prioritized_replay(replay_sft, hist_quota, rng, priority_ratio=0.70)
+            rl_part = new_sft + hist_pick
+            anchor_target = int(round(len(rl_part) * args.anchor_ratio / max(1.0 - args.anchor_ratio, 0.1)))
+            anchor_quota = min(len(anchor_rows), max(anchor_target, 24)) if anchor_rows else 0
             anchor_pick = rng.sample(anchor_rows, anchor_quota) if anchor_quota > 0 else []
-            round_train_sft = new_sft + hist_pick + anchor_pick
+            round_train_sft = rl_part + anchor_pick
             rng.shuffle(round_train_sft)
 
-            pref_hist_quota = min(len(replay_pref), max(len(new_pref), 16))
-            round_pref = new_pref + (rng.sample(replay_pref, pref_hist_quota) if pref_hist_quota > 0 else [])
+            pref_hist_quota = min(len(replay_pref), max(len(new_pref), 32))
+            pref_pick = sample_prioritized_replay(replay_pref, pref_hist_quota, rng, priority_ratio=0.75)
+            round_pref = new_pref + pref_pick
             rng.shuffle(round_pref)
 
             t_stats, pairs_iter = train_rl_round(
@@ -887,18 +1178,52 @@ def main() -> None:
                 xm=xm,
             )
 
-            replay_sft = (replay_sft + new_sft)[-args.replay_size :]
-            replay_pref = (replay_pref + new_pref)[-args.replay_size :]
+            replay_sft = trim_replay_by_rounds(
+                replay_sft + new_sft, cur_round, keep_rounds=args.replay_rounds, max_items=args.replay_size
+            )
+            replay_pref = trim_replay_by_rounds(
+                replay_pref + new_pref, cur_round, keep_rounds=args.replay_rounds, max_items=args.replay_size
+            )
             save_jsonl(replay_path, replay_sft)
             save_jsonl(pref_replay_path, replay_pref)
 
             rl_state["round"] = cur_round
             rl_state["global_step"] = int(rl_state["global_step"]) + int(t_stats["steps"])
+            acpl_hist = [float(x) for x in rl_state.get("acpl_history", [])]
+            acpl_hist.append(round(float(h_stats["acpl"]), 2))
+            rl_state["acpl_history"] = acpl_hist[-10:]
+            acpl_ma5 = sum(acpl_hist[-5:]) / len(acpl_hist[-5:])
+            if h_stats["acpl"] < float(rl_state["best_acpl"]):
+                rl_state["best_acpl"] = round(float(h_stats["acpl"]), 2)
+
             save_checkpoint(latest_ckpt, model, optimizer, rl_state["global_step"], config, backend=backend)
 
-            if h_stats["positions"] >= 16 and h_stats["acpl"] < float(rl_state["best_acpl"]):
-                rl_state["best_acpl"] = round(float(h_stats["acpl"]), 2)
+            if h_stats["positions"] >= 16 and acpl_ma5 < float(rl_state["best_acpl_ma5"]):
+                rl_state["best_acpl_ma5"] = round(float(acpl_ma5), 2)
                 save_checkpoint(out_dir / "best_rl.pt", model, optimizer, rl_state["global_step"], config, backend=backend)
+
+            val_stats: dict[str, float] = {}
+            if val_boards and args.val_every > 0 and (cur_round % args.val_every == 0):
+                val_stats = evaluate_fixed_val(
+                    model=model,
+                    tok=tok,
+                    device=device,
+                    val_boards=val_boards,
+                    teacher=teacher,
+                    depth=args.val_depth,
+                )
+                if val_stats["val_acpl"] < float(rl_state["best_val_acpl"]):
+                    rl_state["best_val_acpl"] = round(float(val_stats["val_acpl"]), 2)
+                    save_checkpoint(
+                        out_dir / "best_val.pt", model, optimizer, rl_state["global_step"], config, backend=backend
+                    )
+                if val_stats["val_acpl"] < 150.0 and int(rl_state.get("active_teacher_depth", args.teacher_depth)) < args.teacher_depth + 2:
+                    rl_state["active_teacher_depth"] = args.teacher_depth + 2
+                    print(
+                        f"[chess-rl] val_ACPL={val_stats['val_acpl']:.1f} < 150cp -> "
+                        f"upgraded teacher_depth to {rl_state['active_teacher_depth']}",
+                        flush=True,
+                    )
 
             rl_state_path.write_text(json.dumps(rl_state, indent=2), encoding="utf-8")
 
@@ -907,8 +1232,12 @@ def main() -> None:
                 "global_step": rl_state["global_step"],
                 "elapsed_sec": round(time.time() - start_time, 1),
                 "round_sec": round(time.time() - r_t0, 1),
+                "teacher_depth": cur_depth,
+                "acpl_ma5": round(acpl_ma5, 2),
+                "best_acpl_ma5": rl_state["best_acpl_ma5"],
                 **h_stats,
                 **t_stats,
+                **val_stats,
                 "best_acpl": rl_state["best_acpl"],
             }
             with open(metrics_path, "a", encoding="utf-8") as mf:
@@ -916,13 +1245,22 @@ def main() -> None:
 
             print(
                 f"[chess-rl] round={cur_round} | pos={int(h_stats['positions'])} | "
-                f"ACPL={h_stats['acpl']:.1f}cp (best={rl_state['best_acpl']:.1f}) | "
+                f"ACPL={h_stats['acpl']:.1f}cp ma5={acpl_ma5:.1f}cp (best_ma5={rl_state['best_acpl_ma5']:.1f}) | "
                 f"Best={h_stats['best_rate']*100:.1f}% | Blunder={h_stats['blunder_rate']*100:.1f}% | "
                 f"LegalGen={h_stats['gen_legal_rate']*100:.1f}% | "
                 f"loss={t_stats['loss']:.4f} pref={t_stats['pref_loss']:.4f} | "
                 f"{row_log['round_sec']:.1f}s (total {row_log['elapsed_sec']/3600:.2f}h)",
                 flush=True,
             )
+            if val_stats:
+                print(
+                    f"[chess-rl] VAL ({int(val_stats['val_positions'])} fixed pos) @ round={cur_round} | "
+                    f"val_ACPL={val_stats['val_acpl']:.1f}cp (best_val={rl_state['best_val_acpl']:.1f}) | "
+                    f"val_Best={val_stats['val_best_rate']*100:.1f}% | "
+                    f"val_Blunder={val_stats['val_blunder_rate']*100:.1f}% | "
+                    f"val_LegalGen={val_stats['val_legal_rate']*100:.1f}%",
+                    flush=True,
+                )
     except KeyboardInterrupt:
         print("\n[chess-rl] Stopped by user; latest checkpoint already saved.")
     finally:
