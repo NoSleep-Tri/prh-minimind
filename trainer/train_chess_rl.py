@@ -610,7 +610,7 @@ def _student_pick_move(
     device: torch.device,
     eco: str = "",
     temperature: float = 0.32,
-    max_new_tokens: int = 80,
+    max_new_tokens: int = 128,
 ) -> tuple[chess.Move, bool, str, str]:
     """Generate a move; if illegal, rank legal moves reusing think_text and return raw illegal text."""
     prompt_body = format_chess_prompt(board, eco=eco, include_legal=True, include_pieces=True)
@@ -779,7 +779,7 @@ def evaluate_fixed_val(
     legal_ok = 0
     for board, eco in val_boards:
         mv, was_legal, _, _ = _student_pick_move(
-            model, tok, board, device, eco=eco, temperature=0.0, max_new_tokens=80
+            model, tok, board, device, eco=eco, temperature=0.0, max_new_tokens=128
         )
         if was_legal:
             legal_ok += 1
