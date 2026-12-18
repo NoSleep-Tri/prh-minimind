@@ -339,3 +339,40 @@ def test_kv_cache_and_static_generate_equivalence(tmp_path: Path):
         ref = sum(lp[i, pos - start_pos, seq[pos + 1]].item() for pos in range(start_pos, len(seq) - 1))
         assert abs(kv_scores[uci] - ref) < 1e-4, f"Score mismatch for {uci}: {kv_scores[uci]} vs {ref}"
 
+
+def test_chess_web_lookahead_and_actions(tmp_path: Path):
+    import chess
+    from serve.chess_web import CHESS_HTML_TEMPLATE, handle_board_action, rerank_with_1ply_lookahead
+
+    assert "prh_chess_action" in CHESS_HTML_TEMPLATE and "/api/action" in CHESS_HTML_TEMPLATE
+
+    # Complex tactical position where c4e6 and c4a6 blunder the bishop for free
+    board = chess.Board("r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 8")
+    ranked = [("c4e6", 0.0), ("c4a6", -2.0), ("f1e1", -5.0), ("c4b3", -6.0)]
+    chosen, _, note = rerank_with_1ply_lookahead(board, ranked, top_k=4)
+    assert chosen in ("f1e1", "c4b3")
+    assert "Anti-blunder" in note
+
+    corpus = ["FEN: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 e2e4"] * 10
+    tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    cfg.vocab_size = len(tok)
+    model = MiniMindPRH(cfg).eval()
+
+    st = handle_board_action(model, tok, torch.device("cpu"), {"action": "state"})
+    assert st["turn"] == "w" and "e2e4" in st["legal_moves"]
+
+    hm = handle_board_action(
+        model, tok, torch.device("cpu"), {"action": "human_move", "fen": st["fen"], "move_uci": "e2e4"}
+    )
+    assert hm["error"] == "" and hm["turn"] == "b"
+
+    bad = handle_board_action(
+        model, tok, torch.device("cpu"), {"action": "human_move", "fen": st["fen"], "move_uci": "e2e5"}
+    )
+    assert bad["error"] != ""
+
+    am = handle_board_action(
+        model, tok, torch.device("cpu"), {"action": "ai_move", "fen": hm["fen"], "anti_blunder": True}
+    )
+    assert am["error"] == "" and am["turn"] == "w" and am["ai_move"] in hm["legal_moves"]
