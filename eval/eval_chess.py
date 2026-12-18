@@ -13,15 +13,31 @@ if str(ROOT_DIR) not in sys.path:
 import chess
 import torch
 import torch.nn.functional as F
+from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
 from eval.eval_model import evaluate_retrieval
 from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
 from scripts.prepare_chess_data import CHESS_SYSTEM_PROMPT, format_chess_prompt
+from trainer.train_pretrain import detect_device_and_dtype
 
 UCI_RE = re.compile(r"\b([a-h][1-8][a-h][1-8][qrbn]?)\b")
 THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+def resolve_device(requested: str = "auto") -> tuple[torch.device, torch.dtype, str, str]:
+    if requested == "cpu":
+        return torch.device("cpu"), torch.float32, "CPU", "cpu"
+    if requested == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but not available")
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return torch.device("cuda"), dtype, torch.cuda.get_device_name(0), "cuda"
+    device, dtype, hw_name, backend = detect_device_and_dtype()
+    if requested == "tpu" and backend not in ("tpu", "xla"):
+        raise RuntimeError(f"TPU requested but detected {hw_name} ({backend})")
+    return device, dtype, hw_name, backend
 
 
 def extract_think_and_move(raw_text: str) -> tuple[str, str]:
@@ -42,6 +58,87 @@ def _extract_fen_from_prompt(prompt: str) -> str | None:
         if line.startswith("FEN: "):
             return line[5:].strip()
     return None
+
+
+def _pick_static_bucket(length: int, max_pos: int) -> int:
+    for cand in (256, 384, 512, 768, 1024):
+        if length <= cand <= max_pos:
+            return cand
+    return min(max(length, 1), max_pos)
+
+
+def _score_candidates_prefix_kv(
+    model: MiniMindPRH,
+    cand_seqs: list[list[int]],
+    legal_moves: list[str],
+    start_pos: int,
+    pad_id: int,
+    device: torch.device,
+    use_cuda_amp: bool,
+    amp_dtype: torch.dtype,
+    chunk_size: int = 32,
+) -> list[tuple[str, float]]:
+    common_len = min(len(s) for s in cand_seqs)
+    for pos in range(common_len):
+        t0 = cand_seqs[0][pos]
+        if any(s[pos] != t0 for s in cand_seqs[1:]):
+            common_len = pos
+            break
+    kv_len = min(common_len, start_pos)
+    if kv_len < 1:
+        return []
+
+    prefix_head = torch.tensor([cand_seqs[0][:kv_len]], dtype=torch.long, device=device)
+    if use_cuda_amp:
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            _, base_kvs = model.forward_with_cache(prefix_head, position_offset=0)
+    else:
+        _, base_kvs = model.forward_with_cache(prefix_head, position_offset=0)
+
+    mask_dtype = amp_dtype if use_cuda_amp else next(model.parameters()).dtype
+    scored: list[tuple[str, float]] = []
+
+    for start in range(0, len(legal_moves), chunk_size):
+        chunk_ucis = legal_moves[start : start + chunk_size]
+        chunk_seqs = cand_seqs[start : start + chunk_size]
+        tails = [s[kv_len:] for s in chunk_seqs]
+        b_c = len(tails)
+        max_tail = max(len(t) for t in tails)
+
+        tail_ids = torch.full((b_c, max_tail), pad_id, dtype=torch.long, device=device)
+        tail_mask = torch.zeros((b_c, max_tail), dtype=torch.long, device=device)
+        for i, t in enumerate(tails):
+            tail_ids[i, : len(t)] = torch.tensor(t, dtype=torch.long, device=device)
+            tail_mask[i, : len(t)] = 1
+
+        past_zeros = torch.zeros((b_c, 1, max_tail, kv_len), dtype=mask_dtype, device=device)
+        tail_causal = torch.triu(
+            torch.full((max_tail, max_tail), float("-inf"), dtype=mask_dtype, device=device),
+            diagonal=1,
+        ).unsqueeze(0).unsqueeze(0)
+        tail_pad = torch.where(tail_mask == 0, float("-inf"), 0.0).to(dtype=mask_dtype)
+        tail_pad = tail_pad.unsqueeze(1).unsqueeze(2)
+        attn_mask = torch.cat([past_zeros, tail_causal + tail_pad], dim=-1)
+
+        exp_kvs = [(k.expand(b_c, -1, -1, -1), v.expand(b_c, -1, -1, -1)) for k, v in base_kvs]
+        if use_cuda_amp:
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                tail_logits, _ = model.forward_with_cache(
+                    tail_ids, past_key_values=exp_kvs, position_offset=kv_len, attn_mask=attn_mask
+                )
+        else:
+            tail_logits, _ = model.forward_with_cache(
+                tail_ids, past_key_values=exp_kvs, position_offset=kv_len, attn_mask=attn_mask
+            )
+
+        tail_log_probs = F.log_softmax(tail_logits.float(), dim=-1)
+        for i, (uci, seq) in enumerate(zip(chunk_ucis, chunk_seqs)):
+            score = 0.0
+            for pos in range(start_pos, len(seq) - 1):
+                score += tail_log_probs[i, pos - kv_len, seq[pos + 1]].item()
+            scored.append((uci, score))
+
+    return scored
 
 
 @torch.no_grad()
@@ -82,21 +179,48 @@ def predict_chess_move(
     ]
     start_pos = max(p_len - 1, 0)
     pad_id = tok.pad_token_id or 0
-    chunk_size = 8
-    scored: list[tuple[str, float]] = []
-
+    is_tpu = device.type in ("tpu", "xla")
     use_cuda_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_cuda_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    max_cand_len = max(len(s) for s in cand_seqs)
+
+    # Fast prefix-KV path on CPU/CUDA (reuses prefix computation across all legal moves)
+    if not is_tpu and max_cand_len <= model.config.max_position_embeddings:
+        scored = _score_candidates_prefix_kv(
+            model,
+            cand_seqs,
+            legal_moves,
+            start_pos=start_pos,
+            pad_id=pad_id,
+            device=device,
+            use_cuda_amp=use_cuda_amp,
+            amp_dtype=amp_dtype,
+        )
+        if scored:
+            scored.sort(key=lambda x: x[1], reverse=True)
+            return think_text, gen_move, scored
+
+    # Static-shape chunked scoring path (TPU/XLA-friendly: fixed batch + bucketed seq_len)
+    chunk_size = 16 if (is_tpu or use_cuda_amp) else 8
+    bucket_len = (
+        _pick_static_bucket(max_cand_len, model.config.max_position_embeddings)
+        if is_tpu
+        else None
+    )
+    scored = []
 
     for start in range(0, len(legal_moves), chunk_size):
         chunk_ucis = legal_moves[start : start + chunk_size]
         chunk_seqs = cand_seqs[start : start + chunk_size]
-        max_seq = max(len(s) for s in chunk_seqs)
-        batch_ids = torch.full((len(chunk_seqs), max_seq), pad_id, dtype=torch.long, device=device)
-        batch_mask = torch.zeros((len(chunk_seqs), max_seq), dtype=torch.long, device=device)
+        batch_b = chunk_size if is_tpu else len(chunk_seqs)
+        max_seq = bucket_len if bucket_len is not None else max(len(s) for s in chunk_seqs)
+
+        batch_ids = torch.full((batch_b, max_seq), pad_id, dtype=torch.long, device=device)
+        batch_mask = torch.zeros((batch_b, max_seq), dtype=torch.long, device=device)
         for i, seq in enumerate(chunk_seqs):
-            batch_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
-            batch_mask[i, : len(seq)] = 1
+            trimmed = seq[:max_seq]
+            batch_ids[i, : len(trimmed)] = torch.tensor(trimmed, dtype=torch.long, device=device)
+            batch_mask[i, : len(trimmed)] = 1
 
         if use_cuda_amp:
             with torch.amp.autocast("cuda", dtype=amp_dtype):
@@ -104,13 +228,18 @@ def predict_chess_move(
         else:
             logits = model(batch_ids, attention_mask=batch_mask)["logits"]
 
-        # Only materialize log_softmax for the move + EOS positions (saves >95% VRAM)
-        tail_logits = logits[:, start_pos:-1, :].float()
+        # Only materialize log_softmax for the move + EOS positions (pull tiny tail to CPU on TPU)
+        valid_end = min(max(len(s) for s in chunk_seqs), max_seq)
+        slice_end = max(start_pos, valid_end - 1)
+        tail_logits = logits[: len(chunk_ucis), start_pos:slice_end, :].float()
+        if is_tpu:
+            tail_logits = tail_logits.cpu()
         tail_log_probs = F.log_softmax(tail_logits, dim=-1)
 
         for i, (uci, seq) in enumerate(zip(chunk_ucis, chunk_seqs)):
             score = 0.0
-            for pos in range(start_pos, len(seq) - 1):
+            seq_end = min(len(seq), max_seq)
+            for pos in range(start_pos, seq_end - 1):
                 score += tail_log_probs[i, pos - start_pos, seq[pos + 1]].item()
             scored.append((uci, score))
 
@@ -125,6 +254,7 @@ def evaluate_chess_split(
     device: torch.device,
     max_samples: int = 120,
     include_legal: bool = True,
+    show_progress: bool = True,
 ) -> dict[str, float]:
     rows = []
     with open(val_jsonl, "r", encoding="utf-8") as f:
@@ -156,7 +286,8 @@ def evaluate_chess_split(
     simple_lens: list[int] = []
     complex_lens: list[int] = []
 
-    for row in rows:
+    iterator = tqdm(rows, desc="[chess-eval] Val", unit="pos", disable=not show_progress)
+    for row in iterator:
         fen = _extract_fen_from_prompt(row["prompt"])
         if not fen:
             continue
@@ -210,9 +341,12 @@ def main() -> None:
     parser.add_argument("--max_samples", type=int, default=120)
     parser.add_argument("--no_legal_hint", action="store_true")
     parser.add_argument("--fen", type=str, default=None, help="Optional single FEN to predict")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "tpu", "cuda", "cpu"])
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device, _, hw_name, backend = resolve_device(args.device)
+    print(f"[chess-eval] Hardware: {hw_name} | device={device} | backend={backend}")
+
     tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     config = PRHMiniMindConfig(**ckpt["config"])

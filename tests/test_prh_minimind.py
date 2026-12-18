@@ -287,3 +287,55 @@ def test_colab_notebook_valid_json():
     nb = nbformat.read(nb_path, as_version=4)
     assert len(nb.cells) >= 7
 
+
+def test_kv_cache_and_static_generate_equivalence(tmp_path: Path):
+    import torch.nn.functional as F
+    from eval.eval_chess import _score_candidates_prefix_kv
+
+    torch.manual_seed(123)
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    model = MiniMindPRH(cfg).eval()
+    prompt = torch.randint(3, cfg.vocab_size, (1, 12))
+
+    for rp in (1.0, 1.15):
+        out_kv = model.generate(prompt, max_new_tokens=10, temperature=0.0, repetition_penalty=rp)
+        out_static = model.generate(
+            prompt, max_new_tokens=10, temperature=0.0, repetition_penalty=rp, static_len=32
+        )
+        assert torch.equal(out_kv, out_static), f"Mismatch for repetition_penalty={rp}"
+
+    # Verify prefix-KV candidate scoring matches full-sequence batched forward
+    prefix = [1, 5, 8, 12, 17, 22, 9]
+    cands = [
+        prefix + [30, 31, 2],
+        prefix + [30, 40, 41, 2],
+        prefix + [50, 2],
+    ]
+    ucis = ["a2a3", "a2a4", "e2e4"]
+    start_pos = len(prefix) - 1
+    kv_scores = dict(
+        _score_candidates_prefix_kv(
+            model,
+            cands,
+            ucis,
+            start_pos=start_pos,
+            pad_id=0,
+            device=torch.device("cpu"),
+            use_cuda_amp=False,
+            amp_dtype=torch.float32,
+            chunk_size=2,
+        )
+    )
+
+    max_len = max(len(s) for s in cands)
+    b_ids = torch.zeros((len(cands), max_len), dtype=torch.long)
+    b_mask = torch.zeros((len(cands), max_len), dtype=torch.long)
+    for i, s in enumerate(cands):
+        b_ids[i, : len(s)] = torch.tensor(s)
+        b_mask[i, : len(s)] = 1
+    logits = model(b_ids, attention_mask=b_mask)["logits"]
+    lp = F.log_softmax(logits[:, start_pos:-1, :].float(), dim=-1)
+    for i, (uci, seq) in enumerate(zip(ucis, cands)):
+        ref = sum(lp[i, pos - start_pos, seq[pos + 1]].item() for pos in range(start_pos, len(seq) - 1))
+        assert abs(kv_scores[uci] - ref) < 1e-4, f"Score mismatch for {uci}: {kv_scores[uci]} vs {ref}"
+

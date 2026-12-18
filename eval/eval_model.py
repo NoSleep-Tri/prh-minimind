@@ -17,6 +17,7 @@ from data.good_views import GoodViewPairDataset
 from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
 from model.prh_losses import sigreg_loss
+from trainer.train_pretrain import detect_device_and_dtype
 
 
 @torch.no_grad()
@@ -92,7 +93,8 @@ def main() -> None:
     parser.add_argument("--repetition_penalty", type=float, default=1.2)
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device, _, hw_name, backend = detect_device_and_dtype()
+    print(f"[eval] Hardware: {hw_name} | device={device} | backend={backend}")
     tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     config = PRHMiniMindConfig(**ckpt["config"])

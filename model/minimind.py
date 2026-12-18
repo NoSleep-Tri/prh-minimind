@@ -82,7 +82,9 @@ class GroupedQueryAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        past_key_value: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ):
         bsz, seq_len, _ = x.shape
 
         q = self.q_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
@@ -91,30 +93,43 @@ class GroupedQueryAttention(nn.Module):
 
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
+        if past_key_value is not None:
+            k = torch.cat([past_key_value[0], k], dim=2)
+            v = torch.cat([past_key_value[1], v], dim=2)
+        present_kv = (k, v) if use_cache else None
+
         if self.num_kv_groups > 1:
-            k = k.repeat_interleave(self.num_kv_groups, dim=1)
-            v = v.repeat_interleave(self.num_kv_groups, dim=1)
+            k_attn = k.repeat_interleave(self.num_kv_groups, dim=1)
+            v_attn = v.repeat_interleave(self.num_kv_groups, dim=1)
+        else:
+            k_attn = k
+            v_attn = v
 
         drop_p = self.dropout if self.training else 0.0
         if q.device.type == "tpu":
-            scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+            scores = torch.matmul(q, k_attn.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
             if attn_mask is not None:
                 scores = scores + attn_mask
-            else:
+            elif past_key_value is None:
                 causal = torch.triu(
                     torch.full((seq_len, seq_len), float("-inf"), device=q.device, dtype=q.dtype),
                     diagonal=1,
                 )
                 scores = scores + causal.unsqueeze(0).unsqueeze(0)
             probs = F.softmax(scores.float(), dim=-1).to(q.dtype)
-            out = torch.matmul(probs, v)
-        elif attn_mask is None:
-            out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop_p, is_causal=True)
+            out = torch.matmul(probs, v_attn)
+        elif attn_mask is not None:
+            out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_mask, dropout_p=drop_p)
+        elif past_key_value is not None and seq_len == 1:
+            out = F.scaled_dot_product_attention(q, k_attn, v_attn, dropout_p=drop_p, is_causal=False)
         else:
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop_p)
+            out = F.scaled_dot_product_attention(q, k_attn, v_attn, dropout_p=drop_p, is_causal=True)
 
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.hidden_size)
-        return self.o_proj(out)
+        proj = self.o_proj(out)
+        if use_cache:
+            return proj, present_kv
+        return proj
 
 
 class SwiGLUMLP(nn.Module):
@@ -142,8 +157,23 @@ class MiniMindBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), cos, sin, attn_mask=attn_mask)
+        past_key_value: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ):
+        attn_out = self.attn(
+            self.attn_norm(x),
+            cos,
+            sin,
+            attn_mask=attn_mask,
+            past_key_value=past_key_value,
+            use_cache=use_cache,
+        )
+        if use_cache:
+            delta, present_kv = attn_out
+            x = x + delta
+            x = x + self.mlp(self.mlp_norm(x))
+            return x, present_kv
+        x = x + attn_out
         x = x + self.mlp(self.mlp_norm(x))
         return x
 
@@ -329,6 +359,120 @@ class MiniMindPRH(nn.Module):
             "proj": out["proj"],
         }
 
+    def forward_with_cache(
+        self,
+        input_ids: torch.Tensor,
+        past_key_values: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        position_offset: int = 0,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        """Decode/prefill forward pass returning (logits, present_key_values)."""
+        _, seq_len = input_ids.shape
+        x = self.tok_embeddings(input_ids)
+        cos_all, sin_all = self.rotary(position_offset + seq_len, x.device, x.dtype)
+        cos = cos_all[position_offset : position_offset + seq_len]
+        sin = sin_all[position_offset : position_offset + seq_len]
+
+        new_kvs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for i, layer in enumerate(self.layers):
+            past = past_key_values[i] if past_key_values is not None else None
+            x, present_kv = layer(
+                x,
+                cos,
+                sin,
+                attn_mask=attn_mask,
+                past_key_value=past,
+                use_cache=True,
+            )
+            new_kvs.append(present_kv)
+        logits = self.lm_head(self.norm(x))
+        return logits, new_kvs
+
+    @staticmethod
+    def _sample_next_token(
+        logits: torch.Tensor, temperature: float, top_p: float
+    ) -> torch.Tensor:
+        if temperature <= 0.0:
+            return logits.argmax(dim=-1, keepdim=True)
+        scaled = logits / temperature
+        if 0.0 < top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+            probs = F.softmax(sorted_logits, dim=-1)
+            cum_probs = torch.cumsum(probs, dim=-1)
+            remove_mask = cum_probs - probs > top_p
+            sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
+            scaled = torch.zeros_like(scaled).scatter_(1, sorted_indices, sorted_logits)
+        probs = F.softmax(scaled, dim=-1)
+        return torch.multinomial(probs, num_samples=1)
+
+    @torch.no_grad()
+    def _generate_static(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 128,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.15,
+        eos_token_id: Optional[int] = None,
+        static_len: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Fixed-shape padded generation so TPU/XLA compiles at most one graph per bucket."""
+        self.eval()
+        eos_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
+        bsz, prompt_len = input_ids.shape
+        device = input_ids.device
+        max_pos = self.config.max_position_embeddings
+
+        if static_len is not None:
+            bucket = min(max(static_len, 1), max_pos)
+        else:
+            needed = min(prompt_len + max_new_tokens, max_pos)
+            bucket = max_pos
+            for cand in (256, 384, 512, 768, 1024):
+                if needed <= cand <= max_pos:
+                    bucket = cand
+                    break
+
+        max_prompt = max(bucket - max_new_tokens, 1) if bucket > max_new_tokens else bucket
+        prompt_trim = input_ids[:, -max_prompt:]
+        cur_len = prompt_trim.shape[1]
+
+        pad_id = self.config.pad_token_id or 0
+        buf_ids = torch.full((bsz, bucket), pad_id, dtype=torch.long, device=device)
+        buf_mask = torch.zeros((bsz, bucket), dtype=torch.long, device=device)
+        buf_ids[:, :cur_len] = prompt_trim
+        buf_mask[:, :cur_len] = 1
+
+        seen_mask = torch.zeros((bsz, self.config.vocab_size), dtype=torch.bool, device=device)
+        generated_chunks = [prompt_trim]
+
+        for _ in range(max_new_tokens):
+            if cur_len >= bucket:
+                break
+            out = self.forward(buf_ids, attention_mask=buf_mask)
+            pos_t = torch.tensor([cur_len - 1], dtype=torch.long, device=device)
+            logits = out["logits"].index_select(1, pos_t).squeeze(1).float()
+
+            if repetition_penalty != 1.0:
+                penalized = torch.where(
+                    logits < 0, logits * repetition_penalty, logits / repetition_penalty
+                )
+                logits = torch.where(seen_mask, penalized, logits)
+
+            next_token = self._sample_next_token(logits, temperature, top_p)
+            seen_mask.scatter_(1, next_token, True)
+
+            write_idx = torch.tensor([[cur_len]], dtype=torch.long, device=device).expand(bsz, 1)
+            buf_ids.scatter_(1, write_idx, next_token)
+            buf_mask.scatter_(1, write_idx, torch.ones_like(next_token))
+            cur_len += 1
+            generated_chunks.append(next_token)
+
+            if eos_id is not None and bool((next_token == eos_id).all()):
+                break
+
+        return torch.cat(generated_chunks, dim=1)
+
     @torch.no_grad()
     def generate(
         self,
@@ -338,14 +482,59 @@ class MiniMindPRH(nn.Module):
         top_p: float = 0.9,
         repetition_penalty: float = 1.15,
         eos_token_id: Optional[int] = None,
+        static_len: Optional[int] = None,
     ) -> torch.Tensor:
         self.eval()
-        eos_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
-        generated = input_ids
-        prompt_len = input_ids.shape[1]
+        if input_ids.device.type in ("tpu", "xla") or static_len is not None:
+            return self._generate_static(
+                input_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                eos_token_id=eos_token_id,
+                static_len=static_len,
+            )
 
+        eos_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
+        bsz, prompt_len = input_ids.shape
+        device = input_ids.device
+        max_pos = self.config.max_position_embeddings
+
+        # Fast KV-cache decoding when context fits within max_position_embeddings
+        if prompt_len + max_new_tokens <= max_pos and max_new_tokens > 0:
+            logits_all, past_kv = self.forward_with_cache(input_ids, position_offset=0)
+            logits = logits_all[:, -1, :].float()
+            seen_mask = torch.zeros((bsz, self.config.vocab_size), dtype=torch.bool, device=device)
+            generated_chunks = [input_ids]
+            cur_pos = prompt_len
+
+            for step in range(max_new_tokens):
+                if repetition_penalty != 1.0 and step > 0:
+                    penalized = torch.where(
+                        logits < 0, logits * repetition_penalty, logits / repetition_penalty
+                    )
+                    logits = torch.where(seen_mask, penalized, logits)
+
+                next_token = self._sample_next_token(logits, temperature, top_p)
+                seen_mask.scatter_(1, next_token, True)
+                generated_chunks.append(next_token)
+
+                if eos_id is not None and bool((next_token == eos_id).all()):
+                    break
+                if step + 1 < max_new_tokens:
+                    logits_step, past_kv = self.forward_with_cache(
+                        next_token, past_key_values=past_kv, position_offset=cur_pos
+                    )
+                    logits = logits_step[:, -1, :].float()
+                    cur_pos += 1
+
+            return torch.cat(generated_chunks, dim=1)
+
+        # Fallback sliding-window loop for prompts exceeding max_position_embeddings
+        generated = input_ids
         for _ in range(max_new_tokens):
-            ctx = generated[:, -self.config.max_position_embeddings :]
+            ctx = generated[:, -max_pos :]
             out = self.forward(ctx)
             logits = out["logits"][:, -1, :].float()
 
@@ -358,20 +547,7 @@ class MiniMindPRH(nn.Module):
                         scores < 0, scores * repetition_penalty, scores / repetition_penalty
                     )
 
-            if temperature <= 0.0:
-                next_token = logits.argmax(dim=-1, keepdim=True)
-            else:
-                logits = logits / temperature
-                if 0.0 < top_p < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-                    probs = F.softmax(sorted_logits, dim=-1)
-                    cum_probs = torch.cumsum(probs, dim=-1)
-                    remove_mask = cum_probs - probs > top_p
-                    sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
-                    logits = torch.zeros_like(logits).scatter_(1, sorted_indices, sorted_logits)
-                probs = F.softmax(logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
-
+            next_token = self._sample_next_token(logits, temperature, top_p)
             generated = torch.cat([generated, next_token], dim=1)
             if eos_id is not None and bool((next_token == eos_id).all()):
                 break

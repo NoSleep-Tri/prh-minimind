@@ -20,7 +20,7 @@ import chess.pgn
 import torch
 from transformers import AutoTokenizer
 
-from eval.eval_chess import predict_chess_move
+from eval.eval_chess import predict_chess_move, resolve_device
 from model.config import PRHMiniMindConfig
 from model.minimind import MiniMindPRH
 
@@ -124,9 +124,12 @@ def main() -> None:
     parser.add_argument("--ai_vs_ai", type=int, default=0, help="If >0, play N plies of AI-vs-AI demo")
     parser.add_argument("--fen", type=str, default=None)
     parser.add_argument("--save_pgn", type=str, default=None)
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "tpu", "cuda", "cpu"])
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device, _, hw_name, backend = resolve_device(args.device)
+    print(f"[play-chess] Hardware: {hw_name} | device={device} | backend={backend}")
+
     tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     config = PRHMiniMindConfig(**ckpt["config"])
