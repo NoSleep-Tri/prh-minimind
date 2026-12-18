@@ -25,11 +25,33 @@ CHESS_SYSTEM_PROMPT = (
 )
 
 
-def format_chess_prompt(board: chess.Board, eco: str = "", include_legal: bool = True) -> str:
+def format_board_pieces(board: chess.Board) -> str:
+    """List explicit piece coordinates W[...] B[...] so small LMs don't need to unpack FEN digits."""
+    order = [chess.KING, chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT, chess.PAWN]
+    sym_map = {chess.KING: "K", chess.QUEEN: "Q", chess.ROOK: "R", chess.BISHOP: "B", chess.KNIGHT: "N", chess.PAWN: ""}
+    sides = []
+    for color, tag in ((chess.WHITE, "W"), (chess.BLACK, "B")):
+        items = []
+        for pt in order:
+            pref = sym_map[pt]
+            for sq in sorted(board.pieces(pt, color)):
+                items.append(f"{pref}{chess.square_name(sq)}")
+        sides.append(f"{tag}[{' '.join(items)}]")
+    return " ".join(sides)
+
+
+def format_chess_prompt(
+    board: chess.Board,
+    eco: str = "",
+    include_legal: bool = True,
+    include_pieces: bool = True,
+) -> str:
     turn_str = "white" if board.turn == chess.WHITE else "black"
     parts = [f"FEN: {board.fen()}", f"Turn: {turn_str}"]
     if eco:
         parts.append(f"ECO: {eco}")
+    if include_pieces:
+        parts.append(f"Pieces: {format_board_pieces(board)}")
     if include_legal:
         legal = sorted(m.uci() for m in board.legal_moves)
         parts.append(f"Legal: {' '.join(legal)}")
@@ -81,6 +103,10 @@ def classify_think_budget(
     return "medium"
 
 
+def _fmt_cand(board: chess.Board, m: chess.Move) -> str:
+    return f"{board.san(m)} ({m.uci()})"
+
+
 def build_adaptive_think_response(
     board: chess.Board,
     move: chess.Move,
@@ -108,23 +134,23 @@ def build_adaptive_think_response(
             other_move = m
 
     budget = classify_think_budget(board, move, think_sec=think_sec)
-    chosen_san = board.san(move)
+    chosen_str = _fmt_cand(board, move)
 
     if budget == "fast":
         note = "Khai cuộc quen" if ply <= 6 else "Thế cờ đơn giản"
-        return f"<think>{note} ({n_legal} nước). Đi nhanh {chosen_san}.</think>\n{uci}"
+        return f"<think>{note} ({n_legal} nước). Đi nhanh {chosen_str}.</think>\n{uci}"
 
     if budget == "medium":
         alt_move = next((m for m in cap_moves if m != move), None) or other_move
-        cand_list = [chosen_san] + ([board.san(alt_move)] if alt_move else [])
+        cand_list = [chosen_str] + ([_fmt_cand(board, alt_move)] if alt_move else [])
         cand_str = ", ".join(dict.fromkeys(cand_list))
         return (
             f"<think>Cân nhắc {n_legal} nước ({len(cap_moves)} ăn quân, {len(chk_moves)} chiếu). "
-            f"Xét {cand_str}; chọn {chosen_san} giữ thế chủ động.</think>\n{uci}"
+            f"Xét {cand_str}; chọn {chosen_str} giữ thế chủ động.</think>\n{uci}"
         )
 
-    # Deep tactical analysis (format SAN only for chosen + top 2 checks/captures)
-    tactical = [chosen_san] + [board.san(m) for m in chk_moves[:2]] + [board.san(m) for m in cap_moves[:2]]
+    # Deep tactical analysis (pair SAN with UCI so final move token matches exact square)
+    tactical = [chosen_str] + [_fmt_cand(board, m) for m in chk_moves[:2]] + [_fmt_cand(board, m) for m in cap_moves[:2]]
     cand_str = ", ".join(list(dict.fromkeys(tactical))[:3])
     status = "Đang bị chiếu, phải xử lý an toàn Vua trước. " if in_check else ""
     reason = (
@@ -136,7 +162,7 @@ def build_adaptive_think_response(
         f"<think>Thế cờ phức tạp ({n_legal} nước, {len(cap_moves)} đòn ăn, {len(chk_moves)} nước chiếu). "
         f"{status}1) So sánh các ứng viên: {cand_str}. "
         f"2) Kiểm tra phản công của đối phương sau khi đi. "
-        f"3) Chốt {chosen_san} để {reason}.</think>\n{uci}"
+        f"3) Chốt {chosen_str} để {reason}.</think>\n{uci}"
     )
 
 

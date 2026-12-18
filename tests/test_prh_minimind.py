@@ -262,8 +262,9 @@ def test_chess_prepare_and_eval(tmp_path: Path):
     train_rows = [json.loads(l) for l in Path(stats["train_path"]).read_text(encoding="utf-8").splitlines() if l.strip()]
     val_rows = [json.loads(l) for l in Path(stats["val_path"]).read_text(encoding="utf-8").splitlines() if l.strip()]
     assert all("<think>" in r["response"] and "</think>" in r["response"] for r in train_rows)
-    th, mv = extract_think_and_move("<think>Thế cờ đơn giản.</think>\nd7d5")
-    assert th == "Thế cờ đơn giản." and mv == "d7d5"
+    assert all("Pieces: W[" in r["prompt"] and "B[" in r["prompt"] for r in train_rows)
+    th, mv = extract_think_and_move("<think>Thế cờ đơn giản (20 nước). Đi nhanh d5 (d7d5).</think>\nd7d5")
+    assert th == "Thế cờ đơn giản (20 nước). Đi nhanh d5 (d7d5)." and mv == "d7d5"
 
     corpus = [r["prompt"] + " " + r["response"] for r in train_rows + val_rows] * 10
     tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)
@@ -274,6 +275,11 @@ def test_chess_prepare_and_eval(tmp_path: Path):
     res = evaluate_chess_split(model, tok, stats["val_path"], torch.device("cpu"), max_samples=5)
     assert res["n"] == len(val_rows)
     assert 0.0 <= res["ranked_top1"] <= 1.0
+
+    from serve.play_chess import play_self_demo
+
+    end_board = play_self_demo(model, tok, torch.device("cpu"), plies=2)
+    assert len(end_board.move_stack) == 2
 
 
 def test_colab_notebook_valid_json():
