@@ -426,6 +426,8 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
     )
     assert "fxe6" in sft_rec["response"] and sft_rec["response"].endswith("f1e1")
     assert pref_rec is not None and pref_rec["lose_response"].endswith("c4e6")
+    assert pref_rec["win_response"].endswith("f1e1")
+    assert "f1e1" not in pref_rec["win_response"].split("</think>")[0]
 
     corpus = [sft_rec["prompt"] + " " + sft_rec["response"], pref_rec["lose_response"]] * 10
     tok = train_bpe_tokenizer(corpus, tmp_path / "tok", vocab_size=512, min_frequency=1)

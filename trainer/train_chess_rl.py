@@ -159,7 +159,9 @@ class StockfishTeacher:
         if student_cp is None:
             student_cp = best_cp
 
-        cp_loss = max(0, best_cp - student_cp)
+        clipped_best = max(-1000, min(1000, best_cp))
+        clipped_stu = max(-1000, min(1000, student_cp))
+        cp_loss = max(0, clipped_best - clipped_stu)
         return {
             "best_move": best_move,
             "best_cp": best_cp,
@@ -207,6 +209,8 @@ def build_teacher_rl_sample(
     n_caps = sum(1 for m in board.legal_moves if board.is_capture(m))
     best_str = _fmt_cand(board, best_move)
     stu_str = _fmt_cand(board, student_move)
+    # Neutral <think> prefix for contrastive pairs so neither candidate move is spoiled before the move token
+    neutral_think = f"Thế cờ cần chính xác ({n_legal} nước, {n_caps} đòn ăn). Đánh giá các nước hợp lệ."
 
     if cp_loss <= 25:
         response = build_adaptive_think_response(board, student_move, use_think=True)
@@ -228,8 +232,8 @@ def build_teacher_rl_sample(
             {
                 "prompt": prompt,
                 "system": CHESS_SYSTEM_PROMPT,
-                "win_response": response,
-                "lose_response": f"<think>{think_body}</think>\n{student_move.uci()}",
+                "win_response": f"<think>{neutral_think}</think>\n{chosen_move.uci()}",
+                "lose_response": f"<think>{neutral_think}</think>\n{student_move.uci()}",
                 "cp_loss": cp_loss,
             }
             if cp_loss >= 60 and chosen_move != student_move
@@ -248,8 +252,8 @@ def build_teacher_rl_sample(
             {
                 "prompt": prompt,
                 "system": CHESS_SYSTEM_PROMPT,
-                "win_response": response,
-                "lose_response": f"<think>{think_body}</think>\n{student_move.uci()}",
+                "win_response": f"<think>{neutral_think}</think>\n{best_move.uci()}",
+                "lose_response": f"<think>{neutral_think}</think>\n{student_move.uci()}",
                 "cp_loss": cp_loss,
             }
             if best_move != student_move
@@ -739,7 +743,7 @@ def main() -> None:
     parser.add_argument("--max_len", type=int, default=512)
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--grad_accum", type=int, default=2)
-    parser.add_argument("--lr", type=float, default=3e-5)
+    parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--pref_weight", type=float, default=0.30)
     parser.add_argument("--pref_every", type=int, default=3)
     parser.add_argument("--prh_every", type=int, default=6)
@@ -802,10 +806,14 @@ def main() -> None:
     anchor_rows = load_jsonl(Path(args.anchor_jsonl), limit=8000) if args.anchor_jsonl else []
     seed_fens = load_seed_fens(anchor_rows)
     replay_sft = load_jsonl(replay_path) if args.resume else []
-    replay_pref = load_jsonl(pref_replay_path) if args.resume else []
+    replay_pref = (
+        [r for r in load_jsonl(pref_replay_path) if "Đánh giá các nước hợp lệ." in r.get("win_response", "")]
+        if args.resume
+        else []
+    )
     print(
         f"[chess-rl] Loaded ckpt={load_path} | start_round={rl_state['round']} | "
-        f"replay={len(replay_sft)} | anchor={len(anchor_rows)}"
+        f"replay={len(replay_sft)} | pref_replay={len(replay_pref)} | anchor={len(anchor_rows)}"
     )
 
     num_workers = 0 if backend in ("tpu", "xla") else 2
@@ -846,7 +854,7 @@ def main() -> None:
 
             # Build mixed round training batch: new RL + old replay + human Tribui27 anchor
             hist_quota = min(len(replay_sft), max(args.train_samples_per_round // 3, 32))
-            anchor_quota = min(len(anchor_rows), max(args.train_samples_per_round // 5, 16))
+            anchor_quota = min(len(anchor_rows), max(args.train_samples_per_round // 4, 24))
             hist_pick = rng.sample(replay_sft, hist_quota) if hist_quota > 0 else []
             anchor_pick = rng.sample(anchor_rows, anchor_quota) if anchor_quota > 0 else []
             round_train_sft = new_sft + hist_pick + anchor_pick
