@@ -552,3 +552,97 @@ class MiniMindPRH(nn.Module):
             if eos_id is not None and bool((next_token == eos_id).all()):
                 break
         return generated
+
+    @torch.no_grad()
+    def generate_batch_static(
+        self,
+        prompt_seqs: list[list[int]],
+        max_new_tokens: int = 128,
+        temperature: float = 0.0,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.05,
+        eos_token_id: Optional[int] = None,
+        pad_batch_to: Optional[int] = None,
+        device: Optional[torch.device] = None,
+    ) -> list[list[int]]:
+        """Generate continuations for variable-length prompts in one static (B, bucket) TPU batch.
+
+        Right-pads from position 0 (preserving exact RoPE positions) and reads/writes each row
+        at its own `cur_lens[i]` via static gather/scatter operations.
+        """
+        if not prompt_seqs:
+            return []
+        self.eval()
+        dev = device or next(self.parameters()).device
+        eos_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
+        pad_id = self.config.pad_token_id or 0
+        bos_id = self.config.bos_token_id or 1
+        vocab = self.config.vocab_size
+        max_pos = self.config.max_position_embeddings
+
+        n_real = len(prompt_seqs)
+        bsz = max(n_real, int(pad_batch_to or n_real))
+        max_prompt_len = max(len(s) for s in prompt_seqs)
+        needed = min(max_prompt_len + max_new_tokens, max_pos)
+        bucket = max_pos
+        for cand in (256, 384, 512, 768, 1024):
+            if needed <= cand <= max_pos:
+                bucket = cand
+                break
+
+        max_usable_prompt = max(bucket - max_new_tokens, 1) if bucket > max_new_tokens else bucket
+        buf_ids = torch.full((bsz, bucket), pad_id, dtype=torch.long, device=dev)
+        buf_mask = torch.zeros((bsz, bucket), dtype=torch.long, device=dev)
+        cur_lens_list = [1] * bsz
+
+        for i, seq in enumerate(prompt_seqs):
+            trimmed = seq[-max_usable_prompt:]
+            l_i = len(trimmed)
+            buf_ids[i, :l_i] = torch.tensor(trimmed, dtype=torch.long, device=dev)
+            buf_mask[i, :l_i] = 1
+            cur_lens_list[i] = l_i
+        for i in range(n_real, bsz):
+            buf_ids[i, 0] = bos_id
+            buf_mask[i, 0] = 1
+
+        cur_lens = torch.tensor(cur_lens_list, dtype=torch.long, device=dev)
+        active = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
+        active[:n_real] = True
+        active = active & (cur_lens < bucket).unsqueeze(1)
+
+        seen_mask = torch.zeros((bsz, vocab), dtype=torch.bool, device=dev)
+        out_tokens: list[list[int]] = [[] for _ in range(n_real)]
+
+        for _ in range(max_new_tokens):
+            if not bool(active.any()):
+                break
+            out = self.forward(buf_ids, attention_mask=buf_mask)
+            read_idx = (cur_lens - 1).clamp_min(0).view(bsz, 1, 1).expand(bsz, 1, vocab)
+            logits = out["logits"].gather(1, read_idx).squeeze(1).float()
+
+            if repetition_penalty != 1.0:
+                penalized = torch.where(
+                    logits < 0, logits * repetition_penalty, logits / repetition_penalty
+                )
+                logits = torch.where(seen_mask, penalized, logits)
+
+            next_token = self._sample_next_token(logits, temperature, top_p)
+            step_seen = torch.zeros_like(seen_mask).scatter_(1, next_token, True)
+            seen_mask = seen_mask | (step_seen & active)
+
+            write_idx = cur_lens.clamp_max(bucket - 1).view(bsz, 1)
+            buf_ids.scatter_(1, write_idx, next_token)
+            buf_mask.scatter_(1, write_idx, active.long())
+            cur_lens = cur_lens + active.squeeze(1).long()
+
+            next_cpu = next_token[:n_real, 0].tolist()
+            act_cpu = active[:n_real, 0].tolist()
+            for i in range(n_real):
+                if act_cpu[i]:
+                    out_tokens[i].append(int(next_cpu[i]))
+
+            if eos_id is not None:
+                active = active & (next_token != eos_id)
+            active = active & (cur_lens < bucket).unsqueeze(1)
+
+        return out_tokens

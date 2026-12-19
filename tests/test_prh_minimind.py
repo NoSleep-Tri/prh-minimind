@@ -551,3 +551,18 @@ def test_chess_rl_round_and_losses(tmp_path: Path):
         sigreg_weight=0.05,
     )
     assert t_stats["steps"] >= 1 and t_stats["loss"] > 0
+
+
+def test_generate_batch_static_matches_single():
+    torch.manual_seed(7)
+    cfg = PRHMiniMindConfig.preset("tiny_test")
+    model = MiniMindPRH(cfg).eval()
+    prompts = [torch.randint(3, cfg.vocab_size, (n,)).tolist() for n in (5, 9, 12)]
+    for rp in (1.0, 1.1):
+        outs = model.generate_batch_static(
+            prompts, max_new_tokens=8, temperature=0.0, repetition_penalty=rp, pad_batch_to=4
+        )
+        assert len(outs) == 3
+        for p, o in zip(prompts, outs):
+            ref = model.generate(torch.tensor([p]), max_new_tokens=8, temperature=0.0, repetition_penalty=rp)
+            assert o == ref[0, len(p):].tolist()[: len(o)], f"rp={rp}"

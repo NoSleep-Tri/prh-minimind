@@ -603,6 +603,77 @@ def sample_prioritized_replay(
 
 
 @torch.no_grad()
+def _student_pick_moves_batch(
+    model: MiniMindPRH,
+    tok,
+    boards: list[chess.Board],
+    ecos: list[str],
+    device: torch.device,
+    temperature: float = 0.32,
+    max_new_tokens: int = 128,
+    batch_size: int = 16,
+) -> list[tuple[chess.Move, bool, str, str]]:
+    """Batch-generate moves across multiple boards simultaneously (5-10x faster on TPU)."""
+    if not boards:
+        return []
+    is_tpu = device.type in ("tpu", "xla")
+    results: list[tuple[chess.Move, bool, str, str]] = []
+
+    for start in range(0, len(boards), max(1, batch_size)):
+        chunk_boards = boards[start : start + batch_size]
+        chunk_ecos = ecos[start : start + batch_size]
+        prompts: list[str] = []
+        prompt_seqs: list[list[int]] = []
+        for b, eco in zip(chunk_boards, chunk_ecos):
+            body = format_chess_prompt(b, eco=eco, include_legal=True, include_pieces=True)
+            full_p = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{body}<|assistant|>"
+            prompts.append(full_p)
+            prompt_seqs.append(tok(full_p, add_special_tokens=False)["input_ids"])
+
+        if device.type == "cpu" and len(chunk_boards) == 1:
+            p_ids = torch.tensor([prompt_seqs[0]], dtype=torch.long, device=device)
+            out_ids = model.generate(
+                p_ids, max_new_tokens=max_new_tokens, temperature=temperature, top_p=0.9, repetition_penalty=1.05
+            )
+            gen_seqs = [out_ids[0, p_ids.shape[1] :].tolist()]
+        else:
+            gen_seqs = model.generate_batch_static(
+                prompt_seqs,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=0.9,
+                repetition_penalty=1.05,
+                pad_batch_to=(batch_size if is_tpu else None),
+                device=device,
+            )
+
+        for board, eco, full_p, g_ids in zip(chunk_boards, chunk_ecos, prompts, gen_seqs):
+            raw = tok.decode(g_ids, skip_special_tokens=True).strip()
+            think_text, gen_uci = extract_think_and_move(raw)
+            legal_set = {m.uci() for m in board.legal_moves}
+            if gen_uci in legal_set:
+                results.append((chess.Move.from_uci(gen_uci), True, think_text, ""))
+                continue
+
+            after = raw.split("</think>")[-1].strip() if "</think>" in raw else raw
+            raw_illegal = (gen_uci or (after.split()[0] if after.split() else "invalid"))[:24]
+            ranked = score_legal_moves(
+                model,
+                tok,
+                board,
+                device,
+                think_text=think_text,
+                eco=eco,
+                include_legal=True,
+                full_prompt=full_p,
+            )
+            chosen_uci = ranked[0][0] if ranked else next(iter(legal_set))
+            results.append((chess.Move.from_uci(chosen_uci), False, think_text, raw_illegal))
+
+    return results
+
+
+@torch.no_grad()
 def _student_pick_move(
     model: MiniMindPRH,
     tok,
@@ -612,38 +683,17 @@ def _student_pick_move(
     temperature: float = 0.32,
     max_new_tokens: int = 128,
 ) -> tuple[chess.Move, bool, str, str]:
-    """Generate a move; if illegal, rank legal moves reusing think_text and return raw illegal text."""
-    prompt_body = format_chess_prompt(board, eco=eco, include_legal=True, include_pieces=True)
-    full_prompt = f"<|bos|><|system|>{CHESS_SYSTEM_PROMPT}<|user|>{prompt_body}<|assistant|>"
-    prompt_ids = tok(full_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(device)
-    out_ids = model.generate(
-        prompt_ids,
-        max_new_tokens=max_new_tokens,
-        temperature=temperature,
-        top_p=0.9,
-        repetition_penalty=1.05,
-    )
-    raw = tok.decode(out_ids[0, prompt_ids.shape[1] :], skip_special_tokens=True).strip()
-    think_text, gen_uci = extract_think_and_move(raw)
-    legal_set = {m.uci() for m in board.legal_moves}
-    if gen_uci in legal_set:
-        return chess.Move.from_uci(gen_uci), True, think_text, ""
-
-    after = raw.split("</think>")[-1].strip() if "</think>" in raw else raw
-    raw_illegal = (gen_uci or (after.split()[0] if after.split() else "invalid"))[:24]
-
-    ranked = score_legal_moves(
+    """Single-board wrapper around `_student_pick_moves_batch`."""
+    return _student_pick_moves_batch(
         model,
         tok,
-        board,
+        [board],
+        [eco],
         device,
-        think_text=think_text,
-        eco=eco,
-        include_legal=True,
-        full_prompt=full_prompt,
-    )
-    chosen_uci = ranked[0][0] if ranked else next(iter(legal_set))
-    return chess.Move.from_uci(chosen_uci), False, think_text, raw_illegal
+        temperature=temperature,
+        max_new_tokens=max_new_tokens,
+        batch_size=1,
+    )[0]
 
 
 def _grade_collected(
@@ -672,19 +722,20 @@ def harvest_and_grade_round(
     rng: random.Random,
     round_id: int = 1,
     harvest_temp: float = 0.32,
+    gen_batch_size: int = 16,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float]]:
     model.eval()
+    t_harv = time.time()
     collected: list[tuple[chess.Board, str, chess.Move, str]] = []
     gen_legal_ok = 0
     gen_total = 0
 
-    # Diverse non-repeating seed selection per round
+    # Diverse non-repeating seed selection per round across all active games
     seed_pool = list(seed_fens)
     rng.shuffle(seed_pool)
 
+    games: list[dict[str, Any]] = []
     for g_idx in range(games_per_round):
-        if len(collected) >= positions_cap:
-            break
         use_seed = bool(seed_pool) and (g_idx % 5 != 0)
         if use_seed:
             fen, eco = seed_pool[g_idx % len(seed_pool)]
@@ -692,40 +743,62 @@ def harvest_and_grade_round(
         else:
             board = chess.Board()
             eco = ""
-            # Vary starting openings by 2-4 random legal plies
             for _ in range(rng.choice((2, 4))):
                 if board.is_game_over():
                     break
                 board.push(rng.choice(list(board.legal_moves)))
 
-        # Alternate pure self-play vs sparring against Stockfish (white or black)
         sparring_side: Optional[chess.Color] = None
         if g_idx % 2 == 1:
             sparring_side = chess.BLACK if (g_idx // 2) % 2 == 0 else chess.WHITE
+        games.append({"board": board, "eco": eco, "sparring": sparring_side})
 
-        for _ in range(max_plies):
-            if board.is_game_over() or len(collected) >= positions_cap:
-                break
-            if sparring_side is not None and board.turn == sparring_side:
-                mv = teacher.choose_sparring_move(board, depth=4, skill_level=sparring_skill)
-                board.push(mv)
-                continue
+    for _ in range(max_plies):
+        if len(collected) >= positions_cap:
+            break
 
-            mv, was_legal, _, raw_illegal = _student_pick_move(
-                model, tok, board, device, eco=eco, temperature=harvest_temp
-            )
+        # Advance any active game whose turn is Stockfish sparring
+        for g in games:
+            b = g["board"]
+            if not b.is_game_over() and g["sparring"] is not None and b.turn == g["sparring"]:
+                mv = teacher.choose_sparring_move(b, depth=4, skill_level=sparring_skill)
+                b.push(mv)
+
+        active = [g for g in games if not g["board"].is_game_over()]
+        if not active:
+            break
+
+        rem = positions_cap - len(collected)
+        if len(active) > rem:
+            active = active[:rem]
+
+        picks = _student_pick_moves_batch(
+            model,
+            tok,
+            [g["board"] for g in active],
+            [g["eco"] for g in active],
+            device,
+            temperature=harvest_temp,
+            max_new_tokens=128,
+            batch_size=gen_batch_size,
+        )
+        for g, (mv, was_legal, _, raw_illegal) in zip(active, picks):
+            b = g["board"]
             gen_total += 1
             if was_legal:
                 gen_legal_ok += 1
-            collected.append((board.copy(stack=False), eco, mv, raw_illegal))
-            board.push(mv)
+            collected.append((b.copy(stack=False), g["eco"], mv, raw_illegal))
+            b.push(mv)
 
+    harv_sec = time.time() - t_harv
+    t_sf = time.time()
     evals = _grade_collected(
         teacher,
         [(b, m) for b, _, m, _ in collected],
         depth=teacher_depth,
         multipv=teacher_multipv,
     )
+    sf_sec = time.time() - t_sf
 
     sft_records: list[dict[str, Any]] = []
     pref_records: list[dict[str, Any]] = []
@@ -758,6 +831,8 @@ def harvest_and_grade_round(
         "mistake_rate": mistakes / n_pos,
         "blunder_rate": blunders / n_pos,
         "gen_legal_rate": gen_legal_ok / max(gen_total, 1),
+        "harvest_sec": round(harv_sec, 1),
+        "sf_sec": round(sf_sec, 1),
     }
     return sft_records, pref_records, stats
 
@@ -770,17 +845,25 @@ def evaluate_fixed_val(
     val_boards: list[tuple[chess.Board, str]],
     teacher: Any,
     depth: int = 10,
+    gen_batch_size: int = 16,
 ) -> dict[str, float]:
-    """Evaluate greedy policy on a fixed set of validation positions."""
+    """Evaluate greedy policy on a fixed set of validation positions using batched generation."""
     if not val_boards:
         return {}
     model.eval()
+    picks = _student_pick_moves_batch(
+        model,
+        tok,
+        [b for b, _ in val_boards],
+        [eco for _, eco in val_boards],
+        device,
+        temperature=0.0,
+        max_new_tokens=128,
+        batch_size=gen_batch_size,
+    )
     chosen: list[tuple[chess.Board, chess.Move]] = []
     legal_ok = 0
-    for board, eco in val_boards:
-        mv, was_legal, _, _ = _student_pick_move(
-            model, tok, board, device, eco=eco, temperature=0.0, max_new_tokens=128
-        )
+    for (board, _), (mv, was_legal, _, _) in zip(val_boards, picks):
         if was_legal:
             legal_ok += 1
         chosen.append((board, mv))
@@ -985,6 +1068,7 @@ def main() -> None:
     parser.add_argument("--teacher_depth", type=int, default=10)
     parser.add_argument("--teacher_multipv", type=int, default=3)
     parser.add_argument("--teacher_workers", type=int, default=2, help="Parallel Stockfish worker processes")
+    parser.add_argument("--gen_batch_size", type=int, default=16, help="So van co sinh nuoc di song song")
     parser.add_argument("--sparring_skill", type=int, default=4)
     parser.add_argument("--replay_rounds", type=int, default=5, help="Keep replay samples from last K rounds")
     parser.add_argument("--replay_size", type=int, default=2000)
@@ -1148,6 +1232,7 @@ def main() -> None:
                 rng=rng,
                 round_id=cur_round,
                 harvest_temp=args.harvest_temp,
+                gen_batch_size=args.gen_batch_size,
             )
 
             # 5-round prioritized replay (70% blunder/mistake/illegal) + ~20% Tribui27/GM-Endgame SFT anchor
@@ -1234,6 +1319,7 @@ def main() -> None:
                     val_boards=val_boards,
                     teacher=teacher,
                     depth=args.val_depth,
+                    gen_batch_size=args.gen_batch_size,
                 )
                 if val_stats["val_acpl"] < float(rl_state["best_val_acpl"]):
                     rl_state["best_val_acpl"] = round(float(val_stats["val_acpl"]), 2)
